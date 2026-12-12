@@ -14,6 +14,14 @@ async def test_read_returns_data_and_sends_the_key_as_bearer(api, stellar):
     assert "Idempotency-Key" not in request.headers
 
 
+async def test_requests_name_the_client_and_its_version(api, stellar):
+    from importlib.metadata import version
+
+    route = api.get("/instances").mock(return_value=ok([]))
+    await stellar.instances()
+    assert route.calls.last.request.headers["User-Agent"] == "stellar-aio-mcp/" + version("stellar-aio-mcp")
+
+
 async def test_task_groups_unwraps_the_groups_list(api, stellar):
     api.get(f"/instances/{INST}/task-groups").mock(return_value=ok({"groups": [{"id": "g1"}]}))
     assert await stellar.task_groups(INST) == [{"id": "g1"}]

@@ -8,13 +8,13 @@ backups and updates.
 Not affiliated with or endorsed by Stellar AIO.
 
 **Read this first.** This connector can start tasks, and a started task can spend money. It was
-built and tested against one instance (Stellar 4.1.1 on Windows, a US-English computer, one
-account's sites and settings); [what was tested](#what-was-tested-against-a-real-instance) says
-exactly what, and what was not. Another version of the app, another language or another site may
-behave differently: run the [check](#check-it-against-your-own-instance) against your own
-instance before you rely on it, and try a new kind of task stopped first. It is licensed under
-Apache-2.0 and comes with no warranty (see `LICENSE`); what your tasks buy, enter or change is
-yours to answer for.
+built and tested against one instance (Stellar 4.1.1 on Windows, later the same instance restored
+on macOS; a US-English computer, one account's sites and settings); [what was
+tested](#what-was-tested-against-a-real-instance) says exactly what, and what was not. Another
+version of the app, another language or another site may behave differently: run the
+[check](#check-it-against-your-own-instance) against your own instance before you rely on it, and
+try a new kind of task stopped first. It is licensed under Apache-2.0 and comes with no warranty
+(see `LICENSE`); what your tasks buy, enter or change is yours to answer for.
 
 ## Before you start
 
@@ -75,8 +75,8 @@ Claude Desktop and other clients (`mcpServers` in their config file):
 Restart the MCP client after adding the server, then ask in plain words. The model picks the
 tools; you approve each call unless you have allowed that tool. A first session might go:
 
-- "Which Stellar instances are online, and what is running?" (`list_instances`,
-  `list_task_groups`, `group_statuses`)
+- "Which Stellar instances are online, and what is running?" (`list_instances`, then
+  `list_task_groups` with `only_running`)
 - "What did my Target group do in the last hour? Summarise the errors." (`group_log_summary`,
   `task_log`)
 - "How many checkouts and declines today, by site?" (`orders_summary`, `list_orders`,
@@ -90,7 +90,7 @@ tools; you approve each call unless you have allowed that tool. A first session 
 - "Set the delay of every task in group X to 4000." (`list_tasks`, `edit_tasks`: up to 2,000
   tasks a call)
 - "Start group X, tell me what the tasks say after ten seconds, and stop any that say
-  'Corrupted Task Data'." (`start_tasks`, `group_statuses`, `stop_tasks`)
+  'Corrupted Task Data'." (`start_tasks`, `group_statuses` with `wait_seconds`, `stop_tasks`)
 
 Habits that keep it safe:
 
@@ -119,6 +119,15 @@ Habits that keep it safe:
 `instance` is optional while exactly one instance is online. A group can be given by id, by exact
 name, or as `Site/name` when several sites have a group of that name. Times are epoch milliseconds
 or ISO 8601; without a zone they are read in your zone, and answers show times in your zone.
+
+The API says how many groups of an instance have running tasks, not which. So
+`list_task_groups` with `only_running` reads the statuses of the groups, five at a time, until it
+has found that many, and answers with those groups, how many tasks run in each and what they say
+most often. When nothing runs it reads no statuses at all. One call reads at most 50 groups,
+because the API allows 60 status reads a minute; when groups are left it says how many and how to
+go on.
+`group_statuses` can wait up to 30 seconds before it reads (`wait_seconds`): a model cannot wait
+between two calls, and right after a start the tasks say little.
 
 An instance can hold thousands of profiles and accounts, and the API returns them all at once:
 megabytes, more than a model can read. So `list_profile_groups` and `list_account_groups` answer
@@ -158,6 +167,16 @@ rest.
   at once with "Account Not Found" when started without one). Stellar's own guide has a page per
   site that says what each mode does and needs (https://guides.stellaraio.com/stellar): read it
   before starting a kind of task for the first time.
+- Harvesters are not in the API. Some sites need one started in the app: a Shape harvester
+  (Stellar's guide names Target, Bandai and SportChekCa) or a captcha harvester. The API's
+  description names none, and paths such as `/harvesters` answer `not_found`: it can neither see
+  nor start one. So start them in the app (its Harvesters tab) before you start tasks that sign
+  in or check out there; the guide's page for the site says which modes need one. A task that
+  needs one and finds none does not fail, it waits: a Target task that had to sign in said
+  "Waiting for Shape Cookies (Init OTP Login)" for as long as it ran. One that gets cookies the
+  site refuses says "Shape Ban" and tries again, several times a minute when it was seen; stop it
+  and change the harvester's proxies or browser in the app, or the task's proxy group.
+  `group_statuses`, and `list_task_groups` with `only_running`, say both under `hints`.
 - A task that checks out uses its profile from the moment it starts, not from the moment it finds
   stock. Seen with a product that does not exist: one mode (Crunchyroll `normal`) sent the
   profile's card to be verified within two seconds of its start, one (Walmart `checkout`) began to
@@ -242,17 +261,24 @@ The schema is not the whole app. Seen on a real instance:
 
 Products of a tag group are put in the form the API takes too (`sku` as text, `maxPrice` and `qty`
 as numbers), and a key it does not know is refused. The app keeps only the product fields the site
-of the group uses: a group for Target keeps the title and the price limit, not the quantity.
+of the group uses: a group for Target keeps the title and the price limit, not the quantity, and
+so did a group made for every site.
 
 ## What was tested against a real instance
 
-Through the server itself, over stdio, the way a model calls it:
+Through the server itself, over stdio, the way a model calls it. Everything below was done with
+the app on Windows unless it says macOS:
 
 - **Every mode of every site** (222 modes of 79 sites at the time): a task was created stopped,
   read back, edited, read back again and deleted. 219 were created (the other three need an
   account, and the instance had none for their site); all 1,703 field values came back as sent (a
   password comes back as `<hidden>`); all 217 edits held (two modes have no setting of the kind
   the check edits).
+- **The same on macOS:** the instance was later restored from a backup on a Mac (the same app
+  version, a newer engine). Its schema was the same, 222 modes of 79 sites, with one field more.
+  The [check](#check-it-against-your-own-instance) was run there with its write pass on every
+  site: 34 checks, none failed; the same 219 modes were created, all 1,709 values came back as
+  sent and all 217 edits held.
 - **Against tasks made in the app:** for 24 modes in use on the instance, the settings of up to
   25 tasks made in the app itself were given to `create_tasks` the way a caller writes them
   (texts, numbers, lists of texts), and the stopped task the connector made was compared with the
@@ -271,14 +297,22 @@ Through the server itself, over stdio, the way a model calls it:
 - **A start time and an end time:** six tasks that only watch a product, alike but for the time,
   were started a few minutes before a moment, written once with a one-digit hour and once with
   two. Only the two-digit form was honoured (above); each task held afterwards exactly what was
-  sent.
+  sent. Repeated on macOS, the one-digit form written straight through the API because the
+  connector now pads it: the same result, task for task.
 - **The tools**: 98 checks over 29 of the 34 tools: the shape of every answer, that no answer
   holds a webhook, a password, a cookie or a card, that no answer is larger than a model can read,
   paging, names in place of ids, tasks made per profile, per account and in copies, proxy groups,
   every preview of a deleting tool, and each refusal named above. Then 14 more on three running
   tasks: `start_tasks`, `stop_tasks` and `restart_tasks` by group and by task id, a staggered
   start, `group_statuses`, `task_log` and `group_log_summary`. `create_backup` was run once: it
-  made a backup, and the app removed its oldest one. That makes 33 of the 34.
+  made a backup, and the app removed its oldest one. `create_tag_group` was run once too
+  (below). That makes all 34.
+- **What is running:** on an instance with about 45 task groups, one of them running,
+  `list_task_groups` with `only_running` named that group and how many of its tasks ran after
+  reading ten groups, in four seconds. The statuses of every group, read one by one straight
+  from the API, gave the same group and the same number. With no early stop (every group read)
+  the search took sixteen seconds. A status read with `wait_seconds=5` answered after five and a
+  half seconds. Nothing was started for this.
 - **Kinds of field read from tasks made for the purpose:** seven tasks were made in the app with
   the settings no earlier task had: start and end times, a reservation's dates, a cart scheduler,
   ticked boxes with a text, and a CSV list of one line and of two. Each was then copied through
@@ -338,8 +372,24 @@ Through the server itself, over stdio, the way a model calls it:
   made at all; the change to the tasks of one (above) was sent before the connector checked
   such changes, and the check itself is covered by the connector's own tests and by refusals
   tried against those tasks, which send nothing.
-- **Not run through the server:** `create_tag_group` (the API cannot delete a tag group);
-  `clear_account_cookies` and `install_update` beyond their previews.
+- **A tag group made through the API:** `create_tag_group` without a site made a group for every
+  site. It was listed with no products, found by its name, took a product and gave it up again.
+  Of that product's optional fields it kept the title and the price limit; the quantity and the
+  offer id came back empty. The API cannot delete a tag group, so it was removed in the app.
+- **A task that needs a harvester:** one Target `draw` task was started with a profile whose
+  account had no saved session, while no harvester ran. The app found the account by the
+  profile, loaded the sign-in page and then said "Waiting for Shape Cookies (Init OTP Login)"
+  until it was stopped three minutes later. Asked for the statuses of that group meanwhile,
+  the connector added the hint that a Shape harvester has to be running in the app.
+- **A task that signed in and entered a draw:** the same kind of task (a Target `draw` task made
+  through the connector with a profile, no account and the OTP input `AYCD`) was started in the
+  app while a Shape harvester ran. The app found the account by the profile, waited a minute for
+  Shape cookies, asked for the emailed code and had it 36 seconds later, signed in and entered
+  the draw ("Entered Future Drawings!"): under two minutes from start to entry. This was on
+  macOS. On Windows, shortly before, every sign-in of that task had ended in "Shape Ban"; the
+  task was the same, the computer and its harvester were not. It is the one task so far that
+  did what it was made for on a real site.
+- **Run only as far as their previews:** `clear_account_cookies` and `install_update`.
 - **Kinds of field whose form is not verified** (`sendAs` says so): two site-specific switches of
   Shopify (`mattel-rlc-confirm`, `stanley-cashback-confirm`). Their values are sent as given.
 - **Left to the app:** an app-made task also holds a few settings its schema does not list
@@ -358,7 +408,7 @@ same key and settings as the server (`STELLAR_API_KEY` or `STELLAR_ENV_FILE`, an
     stellar-aio-mcp-check --write --all-sites
     stellar-aio-mcp-check --cleanup                # after a run that died
 
-- **Without `--write` it changes nothing.** It calls every reading tool once and checks that each
+- **Without `--write` it changes nothing.** It calls every reading tool and checks that each
   answers, that no answer is larger than a model can read, that none shows a webhook, a password,
   a cookie, a card or a token, and that an argument a tool does not have is refused.
 - **With `--write`** it makes one task group per site, named `zz-mcp-check` (`--name` changes

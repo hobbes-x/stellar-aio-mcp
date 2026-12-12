@@ -167,6 +167,173 @@ async def test_statuses_are_counted_and_capped(tools, api):
     assert result["byMessage"][0] == {"type": "info", "message": "Stopped", "tasks": 5}
     only = await tools.group_statuses("g1", only_running=True)
     assert len(only["tasks"]) == 3
+    assert "hints" not in result
+
+
+async def test_statuses_say_when_tasks_wait_for_a_harvester(tools, api):
+    """The API can neither see nor start a harvester. A task that needs one waits, and its status
+    means nothing to someone who has not read the app's guide."""
+    groups(api)
+    rows = [{"taskId": "a", "isRunning": True, "type": "ERROR", "message": "Waiting for Shape Cookies (Init OTP Login)"},
+            {"taskId": "b", "isRunning": True, "type": "ERROR", "message": "Waiting for Shape Cookie"},
+            {"taskId": "c", "isRunning": True, "type": "INFO", "message": "Waiting For Captcha"},
+            {"taskId": "d", "isRunning": False, "type": "STOP", "message": "Waiting for Shape Cookies"},
+            {"taskId": "e", "isRunning": True, "type": "INFO", "message": "Waiting for restock"}]
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(rows))
+    hints = (await tools.group_statuses("g1"))["hints"]
+    assert len(hints) == 2
+    assert hints[0].startswith("2 running tasks wait for Shape cookies.") and "Shape Harvesters" in hints[0]
+    assert hints[1].startswith("1 running task waits for a captcha.") and "can neither see nor open one" in hints[1]
+
+
+async def test_statuses_say_when_tasks_are_refused_by_shape(tools, api):
+    """Seen on a real instance: a task that had its cookies went round and round between "Init OTP
+    Login" and "Shape Ban", several times a minute, until someone stopped it."""
+    groups(api)
+    rows = [{"taskId": "a", "isRunning": True, "type": "ERROR", "message": "Shape Ban (Init OTP Login) - retrying in 9s"},
+            {"taskId": "b", "isRunning": True, "type": "ERROR", "message": "Init OTP Login : shape ban"},
+            {"taskId": "c", "isRunning": True, "type": "INFO", "message": "Init OTP Login"}]
+    route = api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(rows))
+    hints = (await tools.group_statuses("g1"))["hints"]
+    assert len(hints) == 1 and hints[0].startswith("2 running tasks are refused by the site's Shape protection")
+    assert "stop the tasks" in hints[0] and "the API cannot" in hints[0]
+    route.mock(return_value=ok(rows[:1]))
+    assert (await tools.group_statuses("g1"))["hints"][0].startswith("1 running task is refused by")
+
+
+async def test_what_is_running_says_when_a_group_waits_for_a_harvester(tools, api):
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=3, runningGroups=1)]))
+    groups(api)
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(
+        return_value=ok(running(3, "Waiting for Shape Cookies (Init OTP Login)")))
+    api.get(f"/instances/{INST}/task-groups/g2/statuses").mock(return_value=ok(STOPPED))
+    group = (await tools.list_task_groups(only_running=True))["groups"][0]
+    assert group["hints"] == [h for h in group["hints"] if h.startswith("3 running tasks wait for Shape cookies.")] and len(group["hints"]) == 1
+
+
+async def test_statuses_can_wait_a_few_seconds_first(tools, api, no_sleep):
+    """Right after a start the tasks say little. The model has no way to wait; the tool has."""
+    groups(api)
+    route = api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok([]))
+    await tools.group_statuses("g1", wait_seconds=10)
+    assert no_sleep == [10] and route.call_count == 1
+    for wrong in (31, -1):
+        with pytest.raises(ToolError, match="0 to 30"):
+            await tools.group_statuses("g1", wait_seconds=wrong)
+    with pytest.raises(ToolError, match="No task group"):  # a wrong name is found out before the wait
+        await tools.group_statuses("nope", wait_seconds=10)
+    assert no_sleep == [10] and route.call_count == 1
+
+
+# ---- what is running --------------------------------------------------------------------------
+def running(n, message="Waiting for restock"):
+    return [{"taskId": f"t{i}", "isRunning": True, "type": "info", "message": message} for i in range(n)]
+
+
+STOPPED = [{"taskId": "s1", "isRunning": False, "type": "stop", "message": "Stopped"}]
+
+
+async def test_what_is_running_reads_no_statuses_when_the_instance_says_nothing_runs(tools, api):
+    groups(api)
+    statuses = api.get(url__regex=r".*/statuses$").mock(return_value=ok(running(1)))
+    result = await tools.list_task_groups(only_running=True)
+    assert result["groups"] == [] and result["count"] == 0 and result["runningGroups"] == 0
+    assert statuses.call_count == 0
+
+
+async def test_what_is_running_stops_reading_once_every_running_group_is_found(tools, api, monkeypatch):
+    monkeypatch.setattr(server, "STATUS_BATCH", 1)
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=3, runningGroups=1)]))
+    groups(api)
+    first = api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(running(3) + STOPPED))
+    second = api.get(f"/instances/{INST}/task-groups/g2/statuses").mock(return_value=ok(STOPPED))
+    result = await tools.list_task_groups(only_running=True)
+    assert result["count"] == 1 and result["runningTasks"] == 3 and result["groupsRead"] == 1
+    assert result["groups"] == [{"id": "g1", "name": "Target restocks", "site": "target", "taskCount": 40, "running": 3,
+                                 "byMessage": [{"type": "info", "message": "Waiting for restock", "tasks": 3}]}]
+    assert first.call_count == 1 and second.call_count == 0
+    assert "groupsNotRead" not in result and "secret-token" not in json.dumps(result)
+
+
+async def test_what_is_running_reads_five_groups_at_a_time(tools, api):
+    """A status read takes the app about a second, so they are not made one by one. The search still
+    stops with the batch in which the last running group is found."""
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=1, runningGroups=1)]))
+    api.get(f"/instances/{INST}/task-groups").mock(return_value=ok({"groups": [
+        {"id": f"g{i}", "name": f"group {i}", "site": "target", "taskCount": 1} for i in range(12)]}))
+    read = [api.get(f"/instances/{INST}/task-groups/g{i}/statuses").mock(return_value=ok(running(1) if i == 6 else STOPPED))
+            for i in range(12)]
+    result = await tools.list_task_groups(only_running=True)
+    assert [g["id"] for g in result["groups"]] == ["g6"] and result["groupsRead"] == 10
+    assert [r.call_count for r in read] == [1] * 10 + [0, 0] and "groupsNotRead" not in result
+
+
+async def test_what_is_running_keeps_the_groups_after_a_refused_read_for_the_next_call(tools, api):
+    """Within a batch a later read can succeed after an earlier one was refused for the limit. Only
+    the groups before the refused one count as read, so that `after` leaves none out."""
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=3, runningGroups=3)]))
+    api.get(f"/instances/{INST}/task-groups").mock(return_value=ok({"groups": [
+        {"id": f"g{i}", "name": f"group {i}", "site": "target", "taskCount": 1} for i in range(4)]}))
+    for i in range(4):
+        api.get(f"/instances/{INST}/task-groups/g{i}/statuses").mock(
+            return_value=fail(429, "rate_limited", headers={"Retry-After": "45"}) if i == 1 else ok(running(1)))
+    result = await tools.list_task_groups(only_running=True)
+    assert [g["id"] for g in result["groups"]] == ["g0"] and result["groupsRead"] == 1
+    assert result["groupsNotRead"] == 3 and result["after"] == "g0"
+
+
+async def test_what_is_running_reads_every_group_of_a_site(tools, api):
+    """The instance counts the running groups of all sites, so within one site there is no telling
+    when the last one is found."""
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=5, runningGroups=1)]))
+    api.get(f"/instances/{INST}/task-groups").mock(return_value=ok({"groups": [
+        {"id": "g1", "name": "A", "site": "target", "taskCount": 2},
+        {"id": "g2", "name": "B", "site": "target", "taskCount": 2},
+        {"id": "g3", "name": "empty", "site": "target", "taskCount": 0},
+        {"id": "g4", "name": "C", "site": "walmart", "taskCount": 2}]}))
+    read = {g: api.get(f"/instances/{INST}/task-groups/{g}/statuses").mock(return_value=ok(running(5) if g == "g1" else STOPPED))
+            for g in ("g1", "g2", "g3", "g4")}
+    result = await tools.list_task_groups(site="Target", only_running=True)
+    assert [g["id"] for g in result["groups"]] == ["g1"] and result["groupsRead"] == 2
+    assert [read[g].call_count for g in ("g1", "g2", "g3", "g4")] == [1, 1, 0, 0]  # an empty group is not read
+
+
+async def test_what_is_running_goes_on_where_one_call_stopped(tools, api, monkeypatch):
+    monkeypatch.setattr(server, "STATUS_READS", 1)  # and so one read at a time
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=2, runningGroups=1)]))
+    groups(api)
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(STOPPED))
+    api.get(f"/instances/{INST}/task-groups/g2/statuses").mock(return_value=ok(running(2)))
+    part = await tools.list_task_groups(only_running=True)
+    assert part["groups"] == [] and part["groupsRead"] == 1 and part["groupsNotRead"] == 1 and part["after"] == "g1"
+    assert "after='g1'" in part["next"] and "at most 1 groups" in part["next"]
+    rest = await tools.list_task_groups(only_running=True, after="g1")
+    assert [g["id"] for g in rest["groups"]] == ["g2"] and "groupsNotRead" not in rest
+    with pytest.raises(ToolError, match="No task group 'gone'"):
+        await tools.list_task_groups(only_running=True, after="gone")
+    with pytest.raises(ToolError, match="only_running=true"):
+        await tools.list_task_groups(after="g1")
+
+
+async def test_what_is_running_says_so_when_the_api_limit_stops_it(tools, api, monkeypatch):
+    monkeypatch.setattr(server, "STATUS_BATCH", 1)
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=2, runningGroups=2)]))
+    groups(api)
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(running(1)))
+    api.get(f"/instances/{INST}/task-groups/g2/statuses").mock(
+        return_value=fail(429, "rate_limited", headers={"Retry-After": "45"}))
+    result = await tools.list_task_groups(only_running=True)
+    assert [g["id"] for g in result["groups"]] == ["g1"] and result["groupsNotRead"] == 1 and result["after"] == "g1"
+    assert "60 status reads a minute" in result["next"] and "in a minute" in result["next"]
+
+
+async def test_what_is_running_skips_a_group_deleted_meanwhile(tools, api):
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=1, runningGroups=1)]))
+    groups(api)
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=fail(404, "not_found"))
+    api.get(f"/instances/{INST}/task-groups/g2/statuses").mock(return_value=ok(running(1)))
+    result = await tools.list_task_groups(only_running=True)
+    assert [g["id"] for g in result["groups"]] == ["g2"] and result["groupsRead"] == 2
 
 
 async def test_task_log_lines_are_given_in_the_configured_zone(tools, api):

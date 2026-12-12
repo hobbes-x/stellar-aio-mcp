@@ -14,12 +14,16 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any, AsyncIterator, Callable
 
 import httpx
 
 BASE_URL = "https://api.stellaraio.com/v1"
-USER_AGENT = "stellar-aio-mcp/0.1"
+try:
+    USER_AGENT = f"stellar-aio-mcp/{version('stellar-aio-mcp')}"
+except PackageNotFoundError:  # run from a copy that was never installed
+    USER_AGENT = "stellar-aio-mcp"
 WRITE_METHODS = {"POST", "PATCH", "PUT", "DELETE"}
 
 # What to tell the caller for each error code the API documents.

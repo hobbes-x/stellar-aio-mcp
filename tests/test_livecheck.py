@@ -50,7 +50,9 @@ class FakeServer:
     def list_instances(self):
         return {"instances": [{"id": "inst-one", "online": True, "runningTasks": 0}]}
 
-    def list_task_groups(self, site=None):
+    def list_task_groups(self, site=None, only_running=False):
+        if only_running:
+            return {"instance": "inst-one", "runningTasks": 0, "runningGroups": 0, "groups": [], "count": 0, "groupsRead": 0}
         rows = [{k: g[k] for k in ("id", "name", "site", "taskCount")} for g in self.groups if site in (None, g["site"])]
         return {"instance": "inst-one", "groups": rows, "count": len(rows)}
 

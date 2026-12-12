@@ -223,6 +223,8 @@ async def read_pass(run: Run) -> None:
               said or "the call went through")
     listing = await run.read("list_task_groups", "the task groups, without their webhooks",
                              lambda d: isinstance(d.get("groups"), list))
+    await run.read("list_task_groups", "what is running, in one call",
+                   lambda d: isinstance(d.get("groups"), list) and "runningGroups" in d, only_running=True)
     groups = (listing or {}).get("groups") or []
     busy = next((g for g in groups if g.get("taskCount")), None)
     if busy:

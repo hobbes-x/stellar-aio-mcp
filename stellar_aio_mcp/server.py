@@ -18,6 +18,7 @@ stripped from every answer.
 """
 from __future__ import annotations
 
+import asyncio
 import difflib
 import functools
 import inspect
@@ -49,7 +50,14 @@ A task's settings (`details`) are checked against the site's schema before they 
 site_schema(site, mode) first, it says how to write each field (`sendAs`). The profiles, accounts
 and proxy groups a task refers to are checked too: one that is not on the instance is refused.
 An instance can hold thousands of profiles and accounts: list_profile_groups and
-list_account_groups give the groups first, then one group a page at a time."""
+list_account_groups give the groups first, then one group a page at a time.
+For "what is running?" call list_task_groups(only_running=true) instead of asking for the statuses
+of every group. After a start, group_statuses(wait_seconds=10) shows what the tasks say by then.
+Harvesters are not in the API. Some sites need one open in the Stellar app: a Shape harvester
+(Stellar's guide names Target, Bandai and SportChekCa) or a captcha harvester. Before starting
+tasks that sign in or check out on such a site, ask the user whether its harvesters run. Without
+one a task waits ("Waiting for Shape Cookies"); with cookies the site refuses it retries ("Shape
+Ban"). The status tools say so under `hints`."""
 
 _ARGUMENTS: dict[str, tuple[str, ...]] = {}      # tool name -> the arguments it has
 
@@ -577,14 +585,89 @@ async def list_instances() -> dict[str, Any]:
     return {"instances": rows, "count": len(rows)}
 
 
+# The API allows a key 60 status reads a minute. A search for what is running takes at most this
+# many, so that the calls that follow it (the statuses of the groups it found) are not kept waiting.
+STATUS_READS = 50
+# A status read takes the app about a second. Five at a time were measured to take two seconds
+# where five in a row took six, so a search of fifty groups ends before an MCP client gives up.
+STATUS_BATCH = 5
+
+
 @_tool(read_only=True, title="List task groups")
-async def list_task_groups(instance: str | None = None, site: str | None = None) -> dict[str, Any]:
-    """Task groups of an instance: id, name, site and number of tasks. `site` keeps one site's groups."""
+async def list_task_groups(instance: str | None = None, site: str | None = None, only_running: bool = False,
+                           after: str | None = None) -> dict[str, Any]:
+    """Task groups of an instance: id, name, site and number of tasks. `site` keeps one site's groups.
+
+    `only_running=true` answers "what is running?": only the groups with running tasks, each with
+    how many run and what they say most often (and `hints` when they wait for a harvester). The API has no call for that, so the statuses of
+    the groups are read, five at a time, until every running group is found. At most 50 groups
+    are read in one call (the API allows 60 status reads a minute); when groups are left unread
+    the answer says how many and gives the `after` to call again with."""
     inst = await _instance(instance)
     groups = [_group_row(g) for g in await client().task_groups(inst)]
     if site:
         groups = [g for g in groups if str(g.get("site") or "").lower() == site.strip().lower()]
+    if only_running:
+        return await _running_groups(inst, groups, whole=not site, after=after)
+    if after:
+        raise ToolError("`after` goes with only_running=true. Nothing was read.")
     return {"instance": inst, "groups": groups, "count": len(groups)}
+
+
+async def _running_groups(inst: str, groups: list[dict[str, Any]], *, whole: bool, after: str | None) -> dict[str, Any]:
+    """The groups that have running tasks. The instance says how many there are and not which, so
+    the statuses of the groups are read one by one until that many are found."""
+    global _instances_cache
+    _instances_cache = None  # the counts of this moment, not of twenty seconds ago
+    row = next((r for r in await _online() if r.get("id") == inst), {})
+    said = row.get("runningGroups")
+    out: dict[str, Any] = {"instance": inst, "runningTasks": row.get("runningTasks"), "runningGroups": said}
+    if said == 0:
+        return {**out, "groups": [], "count": 0, "groupsRead": 0}
+    todo = [g for g in groups if g.get("taskCount") != 0]
+    if after:
+        ids = [g.get("id") for g in todo]
+        if after not in ids:
+            raise ToolError(f"No task group '{after}' among those to read. Give `after` as the last answer gave it. Nothing was read.")
+        todo = todo[ids.index(after) + 1:]
+    # Every running group is found once as many are found as the instance counts. That holds for a
+    # search of the whole instance from its start; a search of one site, or one that goes on from
+    # `after`, reads every group it is given.
+    wanted = said if whole and not after and isinstance(said, int) else None
+    found: list[dict[str, Any]] = []
+    read, last, limited = 0, after, False
+    left = list(todo)
+
+    def complete() -> bool:
+        return wanted is not None and len(found) >= wanted
+
+    while left and read < STATUS_READS and not limited and not complete():
+        batch = left[: min(STATUS_BATCH, STATUS_READS - read)]
+        answers = await asyncio.gather(*(client().statuses(inst, g["id"]) for g in batch), return_exceptions=True)
+        for group, rows in zip(batch, answers):
+            if isinstance(rows, StellarError) and rows.code == "rate_limited":
+                limited = True  # this group and those after it stay unread, whatever they answered
+                break
+            if isinstance(rows, StellarError) and rows.code == "not_found":
+                rows = []  # a group deleted since the list was read is no reason to stop
+            elif isinstance(rows, BaseException):
+                raise rows
+            left.pop(0)
+            read, last = read + 1, group["id"]
+            running = [r for r in rows if r.get("isRunning")]
+            if running:
+                counts = Counter((r.get("type") or "", r.get("message") or "") for r in running)
+                hints = _waiting(running)
+                found.append({**group, "running": len(running), **({"hints": hints} if hints else {}),
+                              "byMessage": [{"type": t, "message": m, "tasks": n} for (t, m), n in counts.most_common(5)]})
+    out.update(groups=found, count=len(found), groupsRead=read)
+    if left and not complete():
+        why = ("the API's limit of 60 status reads a minute was reached" if limited
+               else f"one call reads at most {STATUS_READS} groups")
+        again = f"Call again with after='{last}'" if last else "Call again"
+        out.update(groupsNotRead=len(left), after=last,
+                   next=f"{len(left)} groups were not read: {why}. {again}{' in a minute' if limited else ''} for the rest.")
+    return out
 
 
 @_tool(read_only=True, title="List the tasks of a group")
@@ -607,22 +690,64 @@ async def get_task(task_id: str, instance: str | None = None) -> dict[str, Any]:
     return _mask_details(await client().task(inst, task_id))
 
 
+MAX_WAIT = 30  # seconds a status read may wait first; longer, and an MCP client may give the call up
+
+# What a task says while it is held up by something only the Stellar app can change. The API can
+# neither see nor start a harvester, so a status answer says what such a message means. "Waiting
+# for Shape Cookies (Init OTP Login)" and "Shape Ban (Init OTP Login) - retrying in 9s" were seen
+# on a real instance; Stellar's guide writes "Waiting for Shape Cookie" and names no status for a
+# captcha, so that pattern is a wide one. Each entry: the pattern, the verb for one task and for
+# several, and the rest of the sentence.
+_WAITS = (
+    (re.compile(r"shape\s+cookie", re.IGNORECASE), "waits", "wait",
+     "for Shape cookies. A Shape harvester for the site has to be running in the Stellar app "
+     "(Harvesters, Shape Harvesters); the API can neither see nor start one."),
+    (re.compile(r"shape\s+ban", re.IGNORECASE), "is", "are",
+     "refused by the site's Shape protection (\"Shape Ban\") and will go on retrying. The cookies or "
+     "the proxies are being rejected, and Stellar's guide says not to keep restarting a setup that "
+     "fails: stop the tasks, then change the proxy group or the browser of the Shape harvester in the "
+     "app (the API cannot), or give the tasks another checkout proxy group."),
+    (re.compile(r"wait\w*\s+(?:for|on)\s+(?:a\s+)?captcha|captcha\s+harvester", re.IGNORECASE), "waits", "wait",
+     "for a captcha. Where the site uses the app's own captcha harvesters, one has to be open in the "
+     "Stellar app (Harvesters, Captcha Harvesters); the API can neither see nor open one."),
+)
+
+
+def _waiting(rows: list[dict[str, Any]]) -> list[str]:
+    """One line for each thing that holds running tasks up and that only the app can change."""
+    hints = []
+    for pattern, one, several, rest in _WAITS:
+        n = sum(1 for r in rows if r.get("isRunning") and pattern.search(str(r.get("message") or "")))
+        if n:
+            hints.append(f"{n} running task{' ' + one if n == 1 else 's ' + several} {rest}")
+    return hints
+
+
 @_tool(read_only=True, title="Task statuses of a group")
 async def group_statuses(group: str, instance: str | None = None, only_running: bool = False,
-                         limit: int = 50) -> dict[str, Any]:
+                         limit: int = 50, wait_seconds: float = 0) -> dict[str, Any]:
     """Current status of the tasks in a group: totals, the most common status messages, and up to
-    `limit` rows. Tasks that have not run since the app started have no status and are left out."""
+    `limit` rows. Tasks that have not run since the app started have no status and are left out.
+    `wait_seconds` (at most 30) waits that long before reading: right after a start the tasks say
+    little, and a few seconds later they say what they found. `hints` is there when running tasks
+    wait for a harvester, which has to be opened in the app."""
+    if not 0 <= wait_seconds <= MAX_WAIT:
+        raise ToolError(f"wait_seconds is a number from 0 to {MAX_WAIT}. Nothing was read.")
     inst = await _instance(instance)
     g = await _task_group(inst, group)
+    if wait_seconds:
+        await asyncio.sleep(wait_seconds)
     rows = await client().statuses(inst, g["id"])
     running = [r for r in rows if r.get("isRunning")]
     counts = Counter((r.get("type") or "", r.get("message") or "") for r in rows)
     shown = running if only_running else rows
     keep = ("taskId", "isRunning", "type", "message", "productIdentifier", "queuePosition")
+    hints = _waiting(rows)
     return {
         "group": _group_row(g),
         "withStatus": len(rows),
         "running": len(running),
+        **({"hints": hints} if hints else {}),
         "byMessage": [{"type": t, "message": m, "tasks": n} for (t, m), n in counts.most_common(20)],
         "tasks": [{k: r[k] for k in keep if r.get(k) not in (None, "")} for r in shown[: max(0, limit)]],
         "more": max(0, len(shown) - max(0, limit)),
