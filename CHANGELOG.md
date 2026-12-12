@@ -1,5 +1,16 @@
 # Changes
 
+## 0.3.1
+
+- `group_statuses` names the account a task is using (`account`: id, name, email, group). A task
+  made without an account gets one from the app, by its profile's email, and the task's status
+  is the only place that says which. A key without the `accounts` scope gets the account's id.
+- An order has been placed: a Target task made and started through the connector checked out,
+  and `list_orders` showed the order. The README's tested section says how it went, and what
+  happened when a sign-in was refused by the site's Shape protection.
+- Correction in the README: two of the "three things the schema does not say" are in the schema
+  (`uiParams.profile.requiredWithoutAccount`, and a required date).
+
 ## 0.3.0
 
 - **Correction: Shape harvesters are in the API.** Versions up to 0.2.0 said, in the README, in

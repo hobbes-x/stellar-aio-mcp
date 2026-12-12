@@ -129,7 +129,9 @@ most often. When nothing runs it reads no statuses at all. One call reads at mos
 because the API allows 60 status reads a minute; when groups are left it says how many and how to
 go on.
 `group_statuses` can wait up to 30 seconds before it reads (`wait_seconds`): a model cannot wait
-between two calls, and right after a start the tasks say little.
+between two calls, and right after a start the tasks say little. For a task that is using an
+account it names the account (`account`: id, name, email, group), which is the only place where
+the account of a task made without one shows.
 
 The API has no call for harvesters, and needs none for the Shape ones: each Shape harvester of
 the app's Harvesters tab is a task group of the site `ShapeV2` that holds one task. The app's
@@ -174,9 +176,10 @@ rest.
   `tags` field and `create_tasks` writes the reference the app uses. Such a task picks up products
   added to the group while it runs, and stops at start ("No Tags Found!") while the group is empty.
 - An empty account field is not always guest checkout. For some sites the app then looks for a
-  saved account whose email is the profile's email and signs in with it; for some a mode needs an
-  account whatever the schema says (eleven modes whose schema calls the account optional stopped
-  at once with "Account Not Found" when started without one). Stellar's own guide has a page per
+  saved account whose email is the profile's email and uses it; once the task runs,
+  `group_statuses` says which account that is. For some a mode needs an account whatever the
+  schema says (eleven modes whose schema calls the account optional stopped at once with
+  "Account Not Found" when started without one). Stellar's own guide has a page per
   site that says what each mode does and needs (https://guides.stellaraio.com/stellar): read it
   before starting a kind of task for the first time.
 - Some sites need a harvester: a Shape harvester (Stellar's guide names Target, Bandai and
@@ -369,24 +372,36 @@ the app on Windows unless it says macOS:
   the start, and never used. A start does read some of them (the plain-text discount list above
   was refused at the start); whether it reads all of them is not known. What these tests show
   is that the app takes each task as one it can run, and that it stops when told.
-- **One task went through checkout, and its payment was declined** (macOS). A Target `shipping`
+- **One task went through checkout: declined once, then an order** (macOS). A Target `shipping`
   task made through the connector for a product that exists (quantity 1, a profile whose account
   was signed in, no account named) was started with `start_tasks` while two Shape harvesters
   ran. In 18 seconds it checked the sign-in, the cart and the shipping address, found the
   product, waited twelve seconds for Shape cookies, put the product in the cart, submitted the
   checkout and stopped by itself with "Payment Declined": the card of that profile was refused.
   No order was made. `list_declines` showed the decline with the product's title, the mode and
-  the quantity, and the orders were as before. So a task made by the connector does everything
-  a purchase does up to the payment; an order placed through it has still not been seen.
+  the quantity, and the orders were as before. The task was then given another profile in the
+  app and started with `start_tasks` again. Three seconds later its status named the account
+  the app had taken, and in 38 seconds it went through "Submitting Shipping", "Adding to Cart",
+  "Submitting Payment", "Submitting Checkout", "Waiting 25s" and "Checking Order" to "Checked
+  Out!". `list_orders` showed the order with the product's title, the price and the quantity
+  (the order number and the product id of that row were empty), and `orders_summary` counted
+  it. So a task made and started through the connector has placed an order.
+- **A sign-in the site refused** (macOS): a copy of that task whose profile matched an account
+  with no saved session had to sign in. With the same two harvesters running it said "Shape
+  Ban (Init OTP Login)" again and again ("retrying in 2s", later "in 8s") for as long as it
+  ran, in two runs, and the connector's hint for that came with the first status. Five minutes
+  later the same two harvesters served the checkout above, which needed no sign-in.
 - **Starting the rest:** 68 more modes were started the same way, with a product, an address or
   an event that does not exist, no account where the mode allows none, and a stop after 8
   seconds: the 33 that watch with a profile, and 35 that enter a draw, a raffle or a queue,
   request an invite, or act on an account or an order. All were created and started; none said
   "Corrupted Task Data"; none was running after its stop. Most ended at once ("Account Not
-  Found", "Invalid Raffle URL", "product not found"). Three things the schema does not say came
+  Found", "Invalid Raffle URL", "product not found"). One thing the schema does not say came
   out: two watch modes whose profile is marked optional say "Crashed - Restart Task" without one
-  and run with one; one raffle mode is refused by the app without a profile or an account; and
-  a date a mode requires is refused by the API when missing, with the field's name.
+  and run with one. Two things it does say were confirmed: one raffle mode is refused by the app
+  without a profile or an account (its `uiParams` say `requiredWithoutAccount`), and a date a
+  mode marks as required is refused by the API when missing, with the field's name. (Versions
+  up to 0.3.0 counted all three as things the schema does not say.)
 - **Not started:** 22 of the 222 modes. 19 make or change something real whatever the product
   is (14 make an account, 4 reset a password, 1 signs up to a newsletter), and 3 need an account
   of a site the instance had none for. For these, the comparison with tasks made in the app is

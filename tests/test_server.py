@@ -170,6 +170,47 @@ async def test_statuses_are_counted_and_capped(tools, api):
     assert "hints" not in result
 
 
+async def test_a_status_says_which_account_the_task_is_using(tools, api):
+    """A task made without an account gets one from the app, by its profile's email, and only its
+    status says which (`runtimeAccountId`). Seen on a real instance three seconds after a start."""
+    groups(api)
+    rows = [{"taskId": "a", "isRunning": True, "type": "INFO", "message": "Submitting Shipping", "runtimeAccountId": "a1", "runtimeProfileId": ""},
+            {"taskId": "b", "isRunning": True, "type": "INFO", "message": "Monitoring Product", "runtimeAccountId": ""},
+            {"taskId": "c", "isRunning": False, "type": "STOP", "message": "Stopped", "runtimeAccountId": "gone"}]
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(rows))
+    accounts = api.get(f"/instances/{INST}/account-groups").mock(return_value=ok(ACCOUNTS))
+    result = await tools.group_statuses("g1")
+    first, second, third = result["tasks"]
+    assert first["account"] == {"id": "a1", "name": "anna", "email": "anna@example.invalid", "group": "Target main"}
+    assert "account" not in second and "runtimeAccountId" not in first and "runtimeProfileId" not in first
+    assert third["account"] == {"id": "gone"}                 # an id the account list does not have
+    assert "never passed on" not in json.dumps(result)        # nothing else of the account comes along
+    assert accounts.call_count == 1
+    # The list is kept for a minute. An id it does not have gets a fresh look, in case the account
+    # is new, but only when the kept copy is more than ten seconds old: an account that was deleted
+    # must not cost a read of every account at each call.
+    await tools.group_statuses("g1")
+    assert accounts.call_count == 1
+    at, kept = server._refs_cache[(INST, "account_groups")]
+    server._refs_cache[(INST, "account_groups")] = (at - 30, kept)
+    await tools.group_statuses("g1")
+    assert accounts.call_count == 2
+
+
+async def test_statuses_read_no_accounts_when_no_task_uses_one(tools, api):
+    groups(api)
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok([{"taskId": "a", "isRunning": True, "type": "INFO", "message": "Monitoring Product"}]))
+    accounts = api.get(f"/instances/{INST}/account-groups").mock(return_value=ok(ACCOUNTS))
+    assert "account" not in (await tools.group_statuses("g1"))["tasks"][0] and accounts.call_count == 0
+
+
+async def test_a_key_that_may_not_list_accounts_still_gets_the_statuses(tools, api):
+    groups(api)
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok([{"taskId": "a", "isRunning": True, "type": "INFO", "message": "Logged In", "runtimeAccountId": "a1"}]))
+    api.get(f"/instances/{INST}/account-groups").mock(return_value=fail(403, "missing_scope", "The key lacks the scope the endpoint needs"))
+    assert (await tools.group_statuses("g1"))["tasks"][0]["account"] == {"id": "a1"}
+
+
 async def test_statuses_say_when_tasks_wait_for_a_harvester(tools, api):
     """A task that needs a harvester waits, and its status means nothing to someone who has not
     read the app's guide. A Shape harvester is a task the tools can list and start; a captcha

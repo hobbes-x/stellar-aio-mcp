@@ -795,7 +795,9 @@ async def group_statuses(group: str, instance: str | None = None, only_running: 
     `limit` rows. Tasks that have not run since the app started have no status and are left out.
     `wait_seconds` (at most 30) waits that long before reading: right after a start the tasks say
     little, and a few seconds later they say what they found. `hints` is there when running tasks
-    wait for a harvester, which has to be opened in the app."""
+    wait for a harvester or are refused by the site's Shape protection, and says what to do. A row
+    has `account` (id, name, email, group) when the task is using an account: a task made without
+    one gets an account from the app, by its profile's email, and this is where it shows which."""
     if not 0 <= wait_seconds <= MAX_WAIT:
         raise ToolError(f"wait_seconds is a number from 0 to {MAX_WAIT}. Nothing was read.")
     inst = await _instance(instance)
@@ -808,15 +810,45 @@ async def group_statuses(group: str, instance: str | None = None, only_running: 
     shown = running if only_running else rows
     keep = ("taskId", "isRunning", "type", "message", "productIdentifier", "queuePosition")
     hints = _waiting(rows)
+    page = shown[: max(0, limit)]
+    using = await _accounts_in_use(inst, page)
     return {
         "group": _group_row(g),
         "withStatus": len(rows),
         "running": len(running),
         **({"hints": hints} if hints else {}),
         "byMessage": [{"type": t, "message": m, "tasks": n} for (t, m), n in counts.most_common(20)],
-        "tasks": [{k: r[k] for k in keep if r.get(k) not in (None, "")} for r in shown[: max(0, limit)]],
+        "tasks": [{**{k: r[k] for k in keep if r.get(k) not in (None, "")},
+                   **({"account": using[r["runtimeAccountId"]]} if r.get("runtimeAccountId") else {})} for r in page],
         "more": max(0, len(shown) - max(0, limit)),
     }
+
+
+async def _accounts_in_use(inst: str, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """What the account list says about each account a status names (`runtimeAccountId`: the
+    account the task is using right now). The list is kept for a minute, so only what does not
+    change is taken from it: name, email and group, not whether the account is signed in. An id the
+    list does not have gets one fresh look when the kept copy is more than ten seconds old (the
+    account may be new); if it is still not there, or the key lacks the `accounts` scope, the bare
+    id is given."""
+    ids = {r["runtimeAccountId"] for r in rows if r.get("runtimeAccountId")}
+    out: dict[str, dict[str, Any]] = {i: {"id": i} for i in ids}
+
+    def fill(groups: list[dict[str, Any]]) -> None:
+        for g in groups:
+            for a in g.get("accounts") or []:
+                if a.get("id") in ids:
+                    out[a["id"]] = {"id": a["id"], "name": a.get("name"), "email": a.get("email"), "group": g.get("name")}
+
+    if ids:
+        try:
+            kept = _refs_cache.get((inst, "account_groups"))
+            fill(await _listed(inst, "account_groups"))
+            if kept and time.monotonic() - kept[0] > 10 and any(len(row) == 1 for row in out.values()):
+                fill(await _listed(inst, "account_groups", fresh=True))
+        except StellarError:
+            pass
+    return out
 
 
 @_tool(read_only=True, title="Log of a task")
