@@ -1,0 +1,39 @@
+[project]
+name = "stellar-aio-mcp"
+version = "0.1.0"
+description = "Unofficial MCP server and async Python client for the Stellar AIO Public API"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+keywords = ["mcp", "model-context-protocol", "stellar-aio", "claude"]
+dependencies = [
+    "httpx>=0.28",
+    "mcp>=2.0",
+]
+
+[project.scripts]
+stellar-aio-mcp = "stellar_aio_mcp.server:main"
+# A shorter name for the same server.
+stellar-mcp = "stellar_aio_mcp.server:main"
+# Checks the connector against your own instance; see "Check it against your own instance" in the README.
+stellar-aio-mcp-check = "stellar_aio_mcp.livecheck:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=1.0",
+    "respx>=0.22",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["stellar_aio", "stellar_aio_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
