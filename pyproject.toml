@@ -1,6 +1,6 @@
 [project]
 name = "stellar-aio-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unofficial MCP server and async Python client for the Stellar AIO Public API"
 readme = "README.md"
 license = "Apache-2.0"
@@ -11,6 +11,9 @@ dependencies = [
     "httpx>=0.28",
     "mcp>=2.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/hobbes-x/stellar-aio-mcp"
 
 [project.scripts]
 stellar-aio-mcp = "stellar_aio_mcp.server:main"
