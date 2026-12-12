@@ -127,6 +127,11 @@ def test_a_start_time_is_a_list_of_one_text_the_weekday_and_the_time_as_the_app_
     assert one("daytime", "friday 9:05 pm") == ["Friday 09:05:00 PM"]               # case, seconds and a one-digit hour are put right
     assert one("daytime", "Friday 09:05:00 PM") == ["Friday 09:05:00 PM"] and one("daytime", "Friday 12:05 am") == ["Friday 12:05:00 AM"]
     assert one("daytime", "Monday 09:05:00 am") == ["Monday 09:05:00 AM"]           # an hour already in two digits stays
+    # Every day of the week. Versions up to 0.2.0 named Tuesday twice and Thursday not at all, and so
+    # refused a start or end time on a Thursday.
+    for day in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"):
+        assert one("daytime", f"{day.lower()} 9:05 am") == [f"{day} 09:05:00 AM"]
+    assert len(set(fields._DAYS)) == 7
     assert one("daytime", []) == []
     for wrong in ("09:00", "2030-01-01T09:00", "Tuesday 13:00:00 PM", "Someday 9:00:00 AM", "Tuesday 9:61:00 AM", "Tuesday"):
         assert "must be a weekday and a time as the app writes them" in refused("daytime", wrong)
@@ -137,11 +142,13 @@ def test_a_start_time_is_a_list_of_one_text_the_weekday_and_the_time_as_the_app_
 
 def test_a_date_is_the_text_the_app_writes():
     assert one("datetime", "12/31/2030 12:00:00 AM") == "12/31/2030 12:00:00 AM"
-    assert one("datetime", "1/5/2027 9:05 pm") == "1/5/2027 9:05:00 PM" and one("datetime", "01/05/2027 09:05:00 PM") == "01/05/2027 09:05:00 PM"
+    # Month, day and hour go out in two digits: a task made in the app holds "01/05/2027 12:00:00 AM".
+    assert one("datetime", "1/5/2027 9:05 pm") == "01/05/2027 09:05:00 PM" and one("datetime", "01/05/2027 09:05:00 PM") == "01/05/2027 09:05:00 PM"
+    assert one("datetime", "1/1/2027 12:00:00 am") == "01/01/2027 12:00:00 AM"
     for wrong in ("2030-01-01", "2030-01-01T09:00", "13/1/2030 9:00:00 AM", "1/32/2030 9:00:00 AM", "1/1/2030 13:00:00 PM", "1/1/2030", 20300101):
         assert "must be a date and a time as the app writes them" in refused("datetime", wrong)
     out, notes = shape(mode({"type": "datetime", "name": "f"}), {"f": "2030-01-01"}, strict=False)
-    assert out == {"f": "2030-01-01"} and 'f: not the form the app writes, "12/31/2030 12:00:00 AM"; sent as given' in notes
+    assert out == {"f": "2030-01-01"} and 'f: not the form the app writes, "01/05/2030 12:00:00 AM"; sent as given' in notes
 
 
 def test_a_moment_is_stored_as_epoch_seconds():
@@ -183,11 +190,23 @@ def test_a_csv_list_is_not_a_setting_and_the_answer_says_where_it_goes():
 
 
 def test_a_kind_nobody_has_checked_is_sent_as_given_and_the_note_says_so():
-    out, notes = shape(mode({"type": "mattel-rlc-confirm", "name": "addMattelMembership"}), {"addMattelMembership": True})
-    assert out == {"addMattelMembership": True}
-    assert notes == ["addMattelMembership: a `mattel-rlc-confirm` field, form not verified: copy the form from a task made in the app (get_task)"]
-    assert fields.send_as({"type": "mattel-rlc-confirm"}).startswith("not verified")
+    out, notes = shape(mode({"type": "stanley-cashback-confirm", "name": "isRakuten"}), {"isRakuten": True})
+    assert out == {"isRakuten": True}
+    assert notes == ["isRakuten: a `stanley-cashback-confirm` field, form not verified: copy the form from a task made in the app (get_task)"]
+    assert fields.send_as({"type": "stanley-cashback-confirm"}).startswith("not verified")
     assert fields.send_as({"type": "number"}) == "a number"
+
+
+def test_the_membership_box_of_one_store_is_a_plain_yes_or_no():
+    """A task made in the app with the box ticked holds `true`, and the club in a field of its own."""
+    spec = mode({"type": "mattel-rlc-confirm", "name": "addMattelMembership"},
+                {"type": "list", "name": "mattelMembership", "choices": ["Red Line Club", "Club Grayskull"]})
+    out, notes = shape(spec, {"addMattelMembership": True, "mattelMembership": "Red Line Club"})
+    assert out == {"addMattelMembership": True, "mattelMembership": "Red Line Club"} and notes == []
+    out, _ = shape(spec, {"addMattelMembership": "yes", "mattelMembership": "red line club"})
+    assert out == {"addMattelMembership": True, "mattelMembership": "Red Line Club"}
+    assert fields.send_as({"type": "mattel-rlc-confirm"}) == "true or false"
+    assert "must be true or false" in refused("mattel-rlc-confirm", "maybe")
 
 
 def test_an_unknown_name_is_refused_with_the_nearest_names_and_all_the_fields():

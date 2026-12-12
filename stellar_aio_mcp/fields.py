@@ -23,7 +23,8 @@ Times come in three kinds, each read from a task made in the app on a US-English
 `daytime` (Start Time, End Time) is a list holding one text, weekday and time, ["Tuesday
 12:00:00 AM"], the hour always in two digits (the app ignores "9:05:00 AM"), and an empty list
 when not set; `datetime` (a reservation's Start Date) is the
-text "12/31/2030 12:00:00 AM"; `time` (Cart Scheduler) is a number, epoch seconds, and 0 when not
+text "01/05/2030 12:00:00 AM", month and day in two digits (the form's date picker always stores
+midnight); `time` (Cart Scheduler) is a number, epoch seconds, and 0 when not
 set. A text in another form is refused: the API stores it, and what the task then does is unknown.
 
 A `bulk-csv` field (Use Bulk CSV List) is not a setting at all: the app's form makes one task per
@@ -41,6 +42,7 @@ SEND_AS = {
     "input": "text",
     "number": "a number",
     "confirm": "true or false",
+    "mattel-rlc-confirm": "true or false",   # Shopify's "Add Membership?"; the club is a field of its own
     "list": "one of `choices`",
     "segmented": "one of `choices`",
     "multilist": "a list of `choices`",
@@ -50,7 +52,7 @@ SEND_AS = {
     "shopify-sites": "text",
     "check-input": "text (the box is ticked and holds this text); leave it out for an unticked box",
     "daytime": 'a list holding one text, the weekday and the time as the app writes them, the hour in two digits: ["Tuesday 09:05:00 AM"]',
-    "datetime": 'text as the app writes it: "12/31/2030 12:00:00 AM" (month/day/year, 12-hour clock, the app computer\'s time)',
+    "datetime": 'text as the app writes it: "01/05/2030 12:00:00 AM" (month/day/year, month, day and hour in two digits, 12-hour clock, the app computer\'s time)',
     "time": "a moment: epoch seconds, or ISO 8601 text such as 2027-01-15T09:30 (no zone = your zone)",
     "bulk-csv": "not a setting: give the lines to create_tasks as `csv_list`, one task per line, columns as in `choices`",
 }
@@ -58,7 +60,7 @@ UNVERIFIED = "not verified: copy the form from a task made in the app (get_task)
 _YES = {"true", "yes", "on", "1"}
 _NO = {"false", "no", "off", "0"}
 _NUMBER = re.compile(r"-?(\d+(\.\d*)?|\.\d+)")
-_DAYS = ("Monday", "Tuesday", "Wednesday", "Tuesday", "Friday", "Saturday", "Sunday")
+_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _CLOCK = r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])"
 _DAYTIME = re.compile(rf"\s*({'|'.join(_DAYS)})\s+{_CLOCK}\s*", re.IGNORECASE)
 _DATETIME = re.compile(rf"\s*(\d{{1,2}})/(\d{{1,2}})/(\d{{4}})\s+{_CLOCK}\s*")
@@ -257,7 +259,7 @@ def _conditions(cond: dict[str, Any] | str) -> str:
 def _one(field: dict[str, Any], value: Any, strict: bool, creating: bool, zone: tzinfo | None = None) -> Any:
     kind = str(field.get("type"))
     if value is None or (isinstance(value, str) and not value.strip()):
-        if kind in ("number", "confirm", "input", "list", "segmented", "account", "shopify-sites", "check-input", "datetime"):
+        if kind in ("number", "confirm", "mattel-rlc-confirm", "input", "list", "segmented", "account", "shopify-sites", "check-input", "datetime"):
             # Nothing given. A new task simply does not have the field; on an edit the app's own
             # form stores an empty text, which is how it writes "not set".
             return _DROP if creating else ""
@@ -267,7 +269,7 @@ def _one(field: dict[str, Any], value: Any, strict: bool, creating: bool, zone: 
         return value
     if kind == "number":
         return _number(value)
-    if kind == "confirm":
+    if kind in ("confirm", "mattel-rlc-confirm"):
         return _yes_no(value)
     if kind in ("input", "shopify-sites", "account", "check-input"):
         return _text(value)
@@ -285,7 +287,7 @@ def _one(field: dict[str, Any], value: Any, strict: bool, creating: bool, zone: 
         return [_seen(e, _daytime, 'a weekday and a time as the app writes them, "Tuesday 12:00:00 AM"', strict)
                 for e in (value if isinstance(value, list) else [value])]
     if kind == "datetime":
-        return _seen(value, _datetime, 'a date and a time as the app writes them, "12/31/2030 12:00:00 AM" '
+        return _seen(value, _datetime, 'a date and a time as the app writes them, "01/05/2030 12:00:00 AM" '
                      "(month/day/year, 12-hour clock)", strict)
     if kind == "time":
         return _seconds(value, zone)
@@ -307,8 +309,7 @@ def _clock(hour: str, minute: str, second: str | None, half: str, *, two_digits:
     """The time, seconds added. With `two_digits` the hour is padded, which a start or end time
     needs: the app honours "09:05:00 AM" and ignores "9:05:00 AM" without a word (measured by
     starting tasks: with the short form a task started at once and did not stop at its end time,
-    as with a text that is no time at all). Otherwise the hour stays as given: for a date neither
-    form was seen in a task made in the app, and neither was measured."""
+    as with a text that is no time at all). A date is padded too (see `_datetime`)."""
     if not (1 <= int(hour) <= 12 and int(minute) < 60 and int(second or 0) < 60):
         return None
     return f"{int(hour):02d}:{minute}:{second or '00'} {half.upper()}" if two_digits else f"{hour}:{minute}:{second or '00'} {half.upper()}"
@@ -324,11 +325,14 @@ def _datetime(text: str) -> str | None:
     found = _DATETIME.fullmatch(text)
     if not found:
         return None
+    # Month and day in two digits: a task made in the app holds "01/05/2027 12:00:00 AM". The hour
+    # is padded the same way; the form's date picker stores midnight only, so no task made in the
+    # app shows an hour of one digit, and a start or end time is known to need two.
     month, day, year = found.groups()[:3]
-    clock = _clock(*found.groups()[3:])
+    clock = _clock(*found.groups()[3:], two_digits=True)
     if not clock or not (1 <= int(month) <= 12 and 1 <= int(day) <= 31):
         return None
-    return f"{month}/{day}/{year} {clock}"
+    return f"{int(month):02d}/{int(day):02d}/{year} {clock}"
 
 
 def _seconds(value: Any, zone: tzinfo | None) -> int:
@@ -361,7 +365,7 @@ def _unlike(field: dict[str, Any], shaped: Any) -> str:
     if kind == "daytime" and not all(isinstance(e, str) and _daytime(e) for e in shaped):
         return 'not the form the app writes, ["Tuesday 12:00:00 AM"]'
     if kind == "datetime" and not (isinstance(shaped, str) and _datetime(shaped)):
-        return 'not the form the app writes, "12/31/2030 12:00:00 AM"'
+        return 'not the form the app writes, "01/05/2030 12:00:00 AM"'
     return ""
 
 

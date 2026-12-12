@@ -50,6 +50,9 @@ class FakeServer:
     def list_instances(self):
         return {"instances": [{"id": "inst-one", "online": True, "runningTasks": 0}]}
 
+    def list_harvesters(self, site=None):
+        return {"instance": "inst-one", "harvesters": [], "count": 0, "running": 0, "bySite": {}}
+
     def list_task_groups(self, site=None, only_running=False):
         if only_running:
             return {"instance": "inst-one", "runningTasks": 0, "runningGroups": 0, "groups": [], "count": 0, "groupsRead": 0}
@@ -181,10 +184,11 @@ def test_made_up_values_fit_the_kind_of_field_and_leave_defaults_to_the_connecto
     assert made_up({"type": "number", "name": "delay", "defaultValue": "3000"}) is None
     assert made_up({"type": "account", "name": "accountId"}) is None and made_up({"type": "account", "name": "accountId"}, "acc1") == "acc1"
     assert made_up({"type": "daytime", "name": "startTime"}) == ["Monday 09:00:00 AM"] and made_up({"type": "daytime", "name": "endTime"}) == ["Monday 05:00:00 PM"]
-    assert made_up({"type": "datetime", "name": "startDate"}) == "1/1/2030 12:00:00 AM" and made_up({"type": "datetime", "name": "endDate"}) == "1/2/2030 12:00:00 AM"
+    assert made_up({"type": "datetime", "name": "startDate"}) == "01/01/2030 12:00:00 AM" and made_up({"type": "datetime", "name": "endDate"}) == "01/02/2030 12:00:00 AM"
     assert made_up({"type": "time", "name": "cartSchedulerStart"}) == 1893456000 and made_up({"type": "check-input", "name": "discount"}) == "zz-mcp-check"
     assert made_up({"type": "bulk-csv", "name": "csvList", "required": True}) is None      # not a setting of a task
-    assert made_up({"type": "mattel-rlc-confirm", "name": "addMattelMembership"}) is None   # a kind whose form is not verified
+    assert made_up({"type": "mattel-rlc-confirm", "name": "addMattelMembership"}) is True
+    assert made_up({"type": "stanley-cashback-confirm", "name": "isRakuten"}) is None      # a kind whose form is not verified
     # Every made-up value is one the connector itself takes as it is.
     for kind, name in (("daytime", "startTime"), ("daytime", "endTime"), ("datetime", "startDate"), ("time", "cartSchedulerStart"), ("check-input", "discount")):
         field = {"type": kind, "name": name}
@@ -208,6 +212,9 @@ def test_a_stored_value_is_compared_by_value_and_type():
 def test_only_a_shown_secret_counts_as_exposed():
     assert exposed({"groups": [{"webhooks": {"success": "https://example.invalid/hook"}}]}) == {"webhooks"}
     assert exposed({"details": {"password": "<hidden>", "resetInvalidPassword": True, "otpToken": ""}, "hasCookies": 3, "withCookies": 2}) == set()
+    # A Shape harvester's settings name cookies and hold none: a count and a number of milliseconds.
+    assert exposed({"harvesters": [{"cookiesPerTask": "3", "cookieExpiration": "300000"}]}) == set()
+    assert exposed({"harvesters": [{"cookies": "abc"}]}) == {"cookies"}
     assert exposed([{"accounts": [{"sessionCookie": "abc"}]}]) == {"sessionCookie"}
 
 
@@ -219,7 +226,7 @@ async def test_the_read_pass_calls_every_reading_tool_and_changes_nothing():
     await livecheck.read_pass(run)
     assert failed(run) == []
     called = {tool for tool, _ in server.calls}
-    assert called == {"list_instances", "list_task_groups", "list_tasks", "get_task", "task_log", "group_statuses",
+    assert called == {"list_instances", "list_task_groups", "list_harvesters", "list_tasks", "get_task", "task_log", "group_statuses",
                       "group_log_summary", "site_schema", "list_proxy_groups", "list_profile_groups", "list_account_groups",
                       "list_tag_groups", "tag_group_products", "list_orders", "orders_summary", "list_declines",
                       "list_backups", "check_update"}

@@ -36,7 +36,9 @@ from . import fields
 SCRATCH = "zz-mcp-check"
 TOO_LARGE = 100_000         # characters; an answer above this is more than a model can usefully read
 _SECRET_KEY = re.compile(r"webhook|passw|cookie|cvv|cvc|token|secret|api_?key|card", re.IGNORECASE)
-_COUNTS = {"hasCookies", "withCookies"}
+# Names that say "cookie" and hold none: counts of saved sessions, and two settings of a Shape
+# harvester (how many cookies it makes for a task, and for how many milliseconds one is good).
+_COUNTS = {"hasCookies", "withCookies", "cookiesPerTask", "cookieExpiration"}
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 
 Caller = Callable[..., Awaitable[Any]]
@@ -78,7 +80,7 @@ def made_up(field: dict[str, Any], account: str | None = None) -> Any:
         return "zz-mcp-check"
     if kind == "number":
         return 3000 if "delay" in low else 1
-    if kind == "confirm":
+    if kind in ("confirm", "mattel-rlc-confirm"):
         return True
     if kind in ("list", "segmented"):
         choices = [c.get("name") if isinstance(c, dict) else c for c in field.get("choices") or []]
@@ -107,7 +109,7 @@ def made_up(field: dict[str, Any], account: str | None = None) -> Any:
     if kind == "daytime":
         return ["Monday 09:00:00 AM"] if "start" in low else ["Monday 05:00:00 PM"]
     if kind == "datetime":
-        return "1/1/2030 12:00:00 AM" if "start" in low else "1/2/2030 12:00:00 AM"
+        return "01/01/2030 12:00:00 AM" if "start" in low else "01/02/2030 12:00:00 AM"
     if kind == "time":
         return 1893456000       # 2030-01-01 00:00:00 UTC, as epoch seconds
     return None                 # a CSV list is not a setting; a kind whose form is not verified is not sent
@@ -225,6 +227,8 @@ async def read_pass(run: Run) -> None:
                              lambda d: isinstance(d.get("groups"), list))
     await run.read("list_task_groups", "what is running, in one call",
                    lambda d: isinstance(d.get("groups"), list) and "runningGroups" in d, only_running=True)
+    await run.read("list_harvesters", "the Shape harvesters, if the instance has any",
+                   lambda d: isinstance(d.get("harvesters"), list) and "bySite" in d)
     groups = (listing or {}).get("groups") or []
     busy = next((g for g in groups if g.get("taskCount")), None)
     if busy:

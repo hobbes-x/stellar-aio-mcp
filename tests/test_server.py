@@ -171,8 +171,9 @@ async def test_statuses_are_counted_and_capped(tools, api):
 
 
 async def test_statuses_say_when_tasks_wait_for_a_harvester(tools, api):
-    """The API can neither see nor start a harvester. A task that needs one waits, and its status
-    means nothing to someone who has not read the app's guide."""
+    """A task that needs a harvester waits, and its status means nothing to someone who has not
+    read the app's guide. A Shape harvester is a task the tools can list and start; a captcha
+    harvester is not in the API."""
     groups(api)
     rows = [{"taskId": "a", "isRunning": True, "type": "ERROR", "message": "Waiting for Shape Cookies (Init OTP Login)"},
             {"taskId": "b", "isRunning": True, "type": "ERROR", "message": "Waiting for Shape Cookie"},
@@ -182,7 +183,7 @@ async def test_statuses_say_when_tasks_wait_for_a_harvester(tools, api):
     api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(rows))
     hints = (await tools.group_statuses("g1"))["hints"]
     assert len(hints) == 2
-    assert hints[0].startswith("2 running tasks wait for Shape cookies.") and "Shape Harvesters" in hints[0]
+    assert hints[0].startswith("2 running tasks wait for Shape cookies.") and "list_harvesters" in hints[0] and "start_tasks" in hints[0]
     assert hints[1].startswith("1 running task waits for a captcha.") and "can neither see nor open one" in hints[1]
 
 
@@ -196,7 +197,7 @@ async def test_statuses_say_when_tasks_are_refused_by_shape(tools, api):
     route = api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(rows))
     hints = (await tools.group_statuses("g1"))["hints"]
     assert len(hints) == 1 and hints[0].startswith("2 running tasks are refused by the site's Shape protection")
-    assert "stop the tasks" in hints[0] and "the API cannot" in hints[0]
+    assert "stop the tasks" in hints[0] and "list_harvesters" in hints[0] and "edit_tasks" in hints[0]
     route.mock(return_value=ok(rows[:1]))
     assert (await tools.group_statuses("g1"))["hints"][0].startswith("1 running task is refused by")
 
@@ -209,6 +210,50 @@ async def test_what_is_running_says_when_a_group_waits_for_a_harvester(tools, ap
     api.get(f"/instances/{INST}/task-groups/g2/statuses").mock(return_value=ok(STOPPED))
     group = (await tools.list_task_groups(only_running=True))["groups"][0]
     assert group["hints"] == [h for h in group["hints"] if h.startswith("3 running tasks wait for Shape cookies.")] and len(group["hints"]) == 1
+
+
+HARVESTER_GROUPS = {"groups": GROUPS["groups"] + [
+    {"id": "h1", "name": "target", "site": "ShapeV2", "taskCount": 1, "webhooks": {"success": "https://discord.com/api/webhooks/1/secret-token"}},
+    {"id": "h2", "name": "bandai", "site": "ShapeV2", "taskCount": 1},
+    {"id": "h3", "name": "empty", "site": "ShapeV2", "taskCount": 0},
+]}
+
+
+def harvesters(api):
+    """Two Shape harvesters as the API shows them: task groups of a site the list of sites leaves out."""
+    api.get(f"/instances/{INST}/task-groups").mock(return_value=ok(HARVESTER_GROUPS))
+    for group, task, site, browser, proxy in (("h1", "t1", "Target", "Firefox", "ISP B"), ("h2", "t2", "Bandai", "Chrome", "")):
+        api.get(f"/instances/{INST}/task-groups/{group}/tasks").mock(return_value=ok({"tasks": [{"id": task, "mode": "gen-experimental"}]}))
+        api.get(f"/instances/{INST}/tasks/{task}").mock(return_value=ok({
+            "id": task, "name": group, "mode": "gen-experimental", "site": "ShapeV2", "checkoutSet": proxy,
+            "details": {"siteName": site, "cookieExpiration": "300000", "cookiesPerTask": "3", "shapeBrowser": browser}}))
+    api.get(f"/instances/{INST}/task-groups/h1/statuses").mock(return_value=ok(
+        [{"taskId": "t1", "isRunning": True, "type": "INFO", "message": "Sufficient cookies available, waiting..."}]))
+    return api.get(f"/instances/{INST}/task-groups/h2/statuses").mock(return_value=ok([]))
+
+
+async def test_the_shape_harvesters_are_listed_with_what_they_are_set_to_and_what_they_say(tools, api):
+    """Seen on a real instance: every Shape harvester of the app's Harvesters tab is a task group of
+    the site ShapeV2 that holds one task."""
+    harvesters(api)
+    out = await tools.list_harvesters()
+    assert out["count"] == 2 and out["running"] == 1
+    assert out["bySite"] == {"Target": {"harvesters": 1, "running": 1}, "Bandai": {"harvesters": 1, "running": 0}}
+    assert out["harvesters"][0] == {
+        "task": "t1", "name": "h1", "group": "h1", "groupName": "target", "mode": "gen-experimental", "site": "Target",
+        "browser": "Firefox", "cookiesPerTask": "3", "cookieExpiration": "300000", "proxyGroup": "ISP B", "running": True,
+        "type": "INFO", "message": "Sufficient cookies available, waiting..."}
+    stopped = out["harvesters"][1]
+    assert stopped["site"] == "Bandai" and stopped["running"] is False and stopped["proxyGroup"] is None and "message" not in stopped
+    assert "secret-token" not in json.dumps(out)
+
+
+async def test_the_harvesters_of_one_site(tools, api):
+    harvesters(api)
+    out = await tools.list_harvesters(site="target")
+    assert [h["task"] for h in out["harvesters"]] == ["t1"] and out["bySite"] == {"Target": {"harvesters": 1, "running": 1}}
+    api.get(f"/instances/{INST}/task-groups").mock(return_value=ok(GROUPS))
+    assert await tools.list_harvesters() == {"instance": INST, "harvesters": [], "count": 0, "running": 0, "bySite": {}}
 
 
 async def test_statuses_can_wait_a_few_seconds_first(tools, api, no_sleep):

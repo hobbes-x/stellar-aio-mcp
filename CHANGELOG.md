@@ -1,5 +1,23 @@
 # Changes
 
+## 0.3.0
+
+- **Correction: Shape harvesters are in the API.** Versions up to 0.2.0 said, in the README, in
+  the server's instructions and in `hints`, that the API can neither see nor start a harvester.
+  It can: each Shape harvester of the app's Harvesters tab is a task group of the site `ShapeV2`,
+  which the app's list of sites leaves out.
+- New tool `list_harvesters`: every Shape harvester with its task, the site it makes cookies for,
+  its browser, cookies per task and proxy group, whether it runs and what it says. The task
+  tools work on a harvester by that task id: `start_tasks`, `stop_tasks`, `edit_tasks`,
+  `task_log`, and `create_tasks` for one more inside an existing harvester group.
+- `hints` and the server's instructions now point to `list_harvesters` and say that a wait of a
+  few seconds for Shape cookies is normal while a harvester runs.
+- Fixed: a start or end time on a Thursday was refused ("must be a weekday and a time"). Every
+  earlier version had the bug.
+- A date (`datetime`) is written with its month, day and hour in two digits, as a task made in
+  the app holds it.
+- Shopify's "Add Membership?" (`mattel-rlc-confirm`) is a verified kind now: true or false.
+
 ## 0.2.0
 
 - `list_task_groups` takes `only_running`: the groups that have running tasks, how many run in

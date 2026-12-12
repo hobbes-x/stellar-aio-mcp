@@ -91,6 +91,8 @@ tools; you approve each call unless you have allowed that tool. A first session 
   tasks a call)
 - "Start group X, tell me what the tasks say after ten seconds, and stop any that say
   'Corrupted Task Data'." (`start_tasks`, `group_statuses` with `wait_seconds`, `stop_tasks`)
+- "Is a Shape harvester for Target running? If not, start one." (`list_harvesters`,
+  `start_tasks`)
 
 Habits that keep it safe:
 
@@ -105,8 +107,8 @@ Habits that keep it safe:
 
 ## Tools
 
-**Read (change nothing):** `list_instances`, `list_task_groups`, `list_tasks`, `get_task`,
-`group_statuses`, `task_log`, `group_log_summary`, `site_schema`, `list_proxy_groups`,
+**Read (change nothing):** `list_instances`, `list_task_groups`, `list_harvesters`, `list_tasks`,
+`get_task`, `group_statuses`, `task_log`, `group_log_summary`, `site_schema`, `list_proxy_groups`,
 `list_profile_groups`, `list_account_groups`, `list_tag_groups`, `tag_group_products`, `list_orders`,
 `orders_summary`, `list_declines`, `list_backups`, `check_update`.
 
@@ -128,6 +130,16 @@ because the API allows 60 status reads a minute; when groups are left it says ho
 go on.
 `group_statuses` can wait up to 30 seconds before it reads (`wait_seconds`): a model cannot wait
 between two calls, and right after a start the tasks say little.
+
+The API has no call for harvesters, and needs none for the Shape ones: each Shape harvester of
+the app's Harvesters tab is a task group of the site `ShapeV2` that holds one task. The app's
+list of sites leaves that site out, which is why it is easy to miss. `list_harvesters` puts them
+in one answer: for each its task and group, the site it makes cookies for, its browser, cookies
+per task and proxy group, whether it runs and what it says. The task tools then work on a
+harvester as on any task: `start_tasks` and `stop_tasks`, `edit_tasks` for its browser, cookies
+per task or proxy group (`site_schema("ShapeV2", mode)` names the fields), `task_log`,
+`create_tasks` for one more harvester inside an existing harvester group, `delete_tasks`. Only
+a new harvester group has to be made in the app. Captcha harvesters are not in the API.
 
 An instance can hold thousands of profiles and accounts, and the API returns them all at once:
 megabytes, more than a model can read. So `list_profile_groups` and `list_account_groups` answer
@@ -167,16 +179,19 @@ rest.
   at once with "Account Not Found" when started without one). Stellar's own guide has a page per
   site that says what each mode does and needs (https://guides.stellaraio.com/stellar): read it
   before starting a kind of task for the first time.
-- Harvesters are not in the API. Some sites need one started in the app: a Shape harvester
-  (Stellar's guide names Target, Bandai and SportChekCa) or a captcha harvester. The API's
-  description names none, and paths such as `/harvesters` answer `not_found`: it can neither see
-  nor start one. So start them in the app (its Harvesters tab) before you start tasks that sign
-  in or check out there; the guide's page for the site says which modes need one. A task that
-  needs one and finds none does not fail, it waits: a Target task that had to sign in said
-  "Waiting for Shape Cookies (Init OTP Login)" for as long as it ran. One that gets cookies the
-  site refuses says "Shape Ban" and tries again, several times a minute when it was seen; stop it
-  and change the harvester's proxies or browser in the app, or the task's proxy group.
-  `group_statuses`, and `list_task_groups` with `only_running`, say both under `hints`.
+- Some sites need a harvester: a Shape harvester (Stellar's guide names Target, Bandai and
+  SportChekCa) or a captcha harvester; the guide's page for a site says which modes need one. The
+  API's description names no harvester, and paths such as `/harvesters` answer `not_found`. The
+  Shape harvesters are in it all the same, as tasks (see [Tools](#tools)): `list_harvesters`
+  shows them and `start_tasks` starts one. Versions 0.2.0 and earlier said here that the API
+  could neither see nor start a harvester; that was wrong. Captcha harvesters were not found in
+  the API: open those in the app. A task that needs a Shape harvester and finds none running
+  does not fail, it waits: a Target task that had to sign in said "Waiting for Shape Cookies
+  (Init OTP Login)" for as long as it ran. With harvesters running, a wait of some seconds is
+  normal (twelve, once). A task that gets cookies the site refuses says "Shape Ban" and tries
+  again, several times a minute when it was seen; stop it and change the harvester's browser
+  or proxy group (`edit_tasks`), or the task's proxy group. `group_statuses`, and
+  `list_task_groups` with `only_running`, say both under `hints`.
 - A task that checks out uses its profile from the moment it starts, not from the moment it finds
   stock. Seen with a product that does not exist: one mode (Crunchyroll `normal`) sent the
   profile's card to be verified within two seconds of its start, one (Walmart `checkout`) began to
@@ -211,7 +226,7 @@ So `create_tasks` and `edit_tasks` look every field up in the site's schema befo
 | A number given as text, yes or no given as text, a product id given as a number | Put in the form the app's own form stores (`3000`, `true`, `"12345678"`). |
 | Something that cannot be what the field takes (`"soon"` for a number) | Refused. |
 | An entry of a `tags` field (a product id, a discount code) | Written as the option object the app's form stores. The API does this for a product list only; any other list it stores as given, and the app does not start a task that holds one as plain text. |
-| A start or end time, a date (`daytime`, `datetime`) | Must be in the form the app writes: `["Tuesday 12:00:00 AM"]`, `"12/31/2030 12:00:00 AM"`. Case and missing seconds are put right, a single text is put in a list, and the hour of a start or end time is written in two digits. Any other form is refused: the API stores it, and the task then runs as if it had no time. |
+| A start or end time, a date (`daytime`, `datetime`) | Must be in the form the app writes: `["Tuesday 12:00:00 AM"]`, `"12/31/2030 12:00:00 AM"`. Case and missing seconds are put right, a single text is put in a list, and the hour, and a date's month and day, are written in two digits. Any other form is refused: the API stores it, and the task then runs as if it had no time. |
 | A moment (`time`, the cart scheduler) | Stored as epoch seconds, which is what the app writes. ISO 8601 text (in your zone when it names none) and epoch milliseconds are converted. |
 | A ticked box with a text (`check-input`: a discount, a store password) | Stored as that text. |
 | A CSV list given as a setting (`csvList`) | Refused: the app stores no such field. Give the lines as `csv_list`. For a mode that has no CSV list `csv_list` is refused too: the API would make one identical task per line. |
@@ -235,8 +250,10 @@ made in the app held an hour of one digit, so the app was asked by starting task
 time written with two digits (`09:05:00 AM`) a task waited and began at that moment, and with
 such an end time it stopped; with one digit (`9:05:00 AM`) it started at once and did not stop,
 exactly as with a text that is no time at all. A start or end time therefore always goes out
-with two digits. A date (a reservation's Start Date) with a month, a day or an hour of one digit
-was neither seen nor measured: it is sent as written.
+with two digits. A date (a reservation's Start Date) goes out with its month and day in two
+digits, which is how a task made in the app holds them (`01/05/2027 12:00:00 AM`). The form's
+date picker stores midnight only, so no date with an hour of one digit was seen; the hour is
+padded like the rest.
 
 The schema says in three ways when the app's form hides a field, and each was measured with
 stopped tasks: `{field: value}`; `{field: [values]}`, met by any of them, where `""` stands for a
@@ -306,7 +323,7 @@ the app on Windows unless it says macOS:
   tasks: `start_tasks`, `stop_tasks` and `restart_tasks` by group and by task id, a staggered
   start, `group_statuses`, `task_log` and `group_log_summary`. `create_backup` was run once: it
   made a backup, and the app removed its oldest one. `create_tag_group` was run once too
-  (below). That makes all 34.
+  (below). That made all 34 there were then; `list_harvesters` came later and is covered below.
 - **What is running:** on an instance with about 45 task groups, one of them running,
   `list_task_groups` with `only_running` named that group and how many of its tasks ran after
   reading ten groups, in four seconds. The statuses of every group, read one by one straight
@@ -346,12 +363,21 @@ the app on Windows unless it says macOS:
   disabled. One said "Start Failed - Corrupted Task Data": its list of discount codes had been
   stored as plain text. The connector now writes such a list in the app's form, and the same
   task then started.
-- **No task reached checkout.** The product did not exist and every task was stopped within
-  seconds, so nothing was bought. Settings the app uses only at checkout (a discount code, a
-  payment method, a gift card, a shipping or pickup choice) were stored and accepted at the
-  start, and never used. A start does read some of them (the plain-text discount list above was
-  refused at the start); whether it reads all of them is not known. What these tests show is
-  that the app takes each task as one it can run, and that it stops when told.
+- **None of those tasks reached checkout.** The product did not exist and every task was stopped
+  within seconds, so nothing was bought. Settings the app uses only at checkout (a discount
+  code, a payment method, a gift card, a shipping or pickup choice) were stored and accepted at
+  the start, and never used. A start does read some of them (the plain-text discount list above
+  was refused at the start); whether it reads all of them is not known. What these tests show
+  is that the app takes each task as one it can run, and that it stops when told.
+- **One task went through checkout, and its payment was declined** (macOS). A Target `shipping`
+  task made through the connector for a product that exists (quantity 1, a profile whose account
+  was signed in, no account named) was started with `start_tasks` while two Shape harvesters
+  ran. In 18 seconds it checked the sign-in, the cart and the shipping address, found the
+  product, waited twelve seconds for Shape cookies, put the product in the cart, submitted the
+  checkout and stopped by itself with "Payment Declined": the card of that profile was refused.
+  No order was made. `list_declines` showed the decline with the product's title, the mode and
+  the quantity, and the orders were as before. So a task made by the connector does everything
+  a purchase does up to the payment; an order placed through it has still not been seen.
 - **Starting the rest:** 68 more modes were started the same way, with a product, an address or
   an event that does not exist, no account where the mode allows none, and a stop after 8
   seconds: the 33 that watch with a profile, and 35 that enter a draw, a raffle or a queue,
@@ -380,7 +406,21 @@ the app on Windows unless it says macOS:
   account had no saved session, while no harvester ran. The app found the account by the
   profile, loaded the sign-in page and then said "Waiting for Shape Cookies (Init OTP Login)"
   until it was stopped three minutes later. Asked for the statuses of that group meanwhile,
-  the connector added the hint that a Shape harvester has to be running in the app.
+  the connector added its hint about a Shape harvester.
+- **Shape harvesters, through the task tools** (macOS): the instance held ten Shape harvesters
+  made in the app: ten task groups of the site `ShapeV2`, one task each. `list_harvesters`
+  listed them in five seconds with their sites (nine for Target, one for another site),
+  browsers, cookies per task and whether they ran. Two ran, and their logs showed them serving
+  the task that went through checkout ("Generating ATC Header"). A stopped one was started
+  with `start_tasks`: it said "Starting" and, seven seconds later, "Sufficient cookies
+  available, waiting..."; it was listed under `only_running`, and `stop_tasks` stopped it. One
+  more harvester task was made inside its group with `create_tasks`, started, stopped, changed
+  with `edit_tasks` (browser, cookies per task, proxy group: all three were stored) and
+  deleted. `create_task_group` for that site was refused by the app (`Unknown site`). One
+  harvester held a browser the schema's choices do not name, chosen in the macOS app; to set
+  such a value, pass `strict=false`. Not looked at: whether the app's Harvesters tab shows a
+  harvester task made through the API, and captcha harvesters. The API gives no count of a
+  harvester's cookies and has no call to clear them.
 - **A task that signed in and entered a draw:** the same kind of task (a Target `draw` task made
   through the connector with a profile, no account and the OTP input `AYCD`) was started in the
   app while a Shape harvester ran. The app found the account by the profile, waited a minute for
@@ -390,8 +430,12 @@ the app on Windows unless it says macOS:
   task was the same, the computer and its harvester were not. It is the one task so far that
   did what it was made for on a real site.
 - **Run only as far as their previews:** `clear_account_cookies` and `install_update`.
-- **Kinds of field whose form is not verified** (`sendAs` says so): two site-specific switches of
-  Shopify (`mattel-rlc-confirm`, `stanley-cashback-confirm`). Their values are sent as given.
+- **A switch that one store has** (Shopify's "Add Membership?", `mattel-rlc-confirm`): a task
+  made in the app with the box ticked holds a plain `true`, and the club in a field of its own.
+  Copied through the connector, all eleven settings of that task were stored the same.
+- **A kind of field whose form is not verified** (`sendAs` says so): one site-specific switch of
+  Shopify (`stanley-cashback-confirm`, "Use Rakuten?"), which the app offered for none of the
+  stores it listed. Its value is sent as given.
 - **Left to the app:** an app-made task also holds a few settings its schema does not list
   (`cartSchedulerStart: 0` on every mode, an IMAP session beside an OTP choice). The connector
   does not write them, and the tasks it made started all the same.

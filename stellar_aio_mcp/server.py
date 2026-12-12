@@ -53,11 +53,13 @@ An instance can hold thousands of profiles and accounts: list_profile_groups and
 list_account_groups give the groups first, then one group a page at a time.
 For "what is running?" call list_task_groups(only_running=true) instead of asking for the statuses
 of every group. After a start, group_statuses(wait_seconds=10) shows what the tasks say by then.
-Harvesters are not in the API. Some sites need one open in the Stellar app: a Shape harvester
-(Stellar's guide names Target, Bandai and SportChekCa) or a captcha harvester. Before starting
-tasks that sign in or check out on such a site, ask the user whether its harvesters run. Without
-one a task waits ("Waiting for Shape Cookies"); with cookies the site refuses it retries ("Shape
-Ban"). The status tools say so under `hints`."""
+Some sites need a Shape harvester (Stellar's guide names Target, Bandai and SportChekCa). The
+app's Shape harvesters are tasks too: list_harvesters shows each one, the site it serves and
+whether it runs; start_tasks and stop_tasks start and stop one, edit_tasks changes its browser,
+cookies per task or proxy group. Before starting tasks that sign in or check out on such a site,
+see that a harvester for it runs. Without one a task waits ("Waiting for Shape Cookies"; a few
+seconds of that are normal); with cookies the site refuses it retries ("Shape Ban"). The status
+tools say so under `hints`. Captcha harvesters are not in the API: ask the user about those."""
 
 _ARGUMENTS: dict[str, tuple[str, ...]] = {}      # tool name -> the arguments it has
 
@@ -599,7 +601,8 @@ async def list_task_groups(instance: str | None = None, site: str | None = None,
     """Task groups of an instance: id, name, site and number of tasks. `site` keeps one site's groups.
 
     `only_running=true` answers "what is running?": only the groups with running tasks, each with
-    how many run and what they say most often (and `hints` when they wait for a harvester). The API has no call for that, so the statuses of
+    how many run and what they say most often (and `hints` when they wait for a harvester; a
+    running Shape harvester is itself listed, under the site `ShapeV2`). The API has no call for that, so the statuses of
     the groups are read, five at a time, until every running group is found. At most 50 groups
     are read in one call (the API allows 60 status reads a minute); when groups are left unread
     the answer says how many and gives the `after` to call again with."""
@@ -670,6 +673,67 @@ async def _running_groups(inst: str, groups: list[dict[str, Any]], *, whole: boo
     return out
 
 
+# The Shape harvesters of the app's Harvesters tab are task groups of these two sites, which the
+# app's list of sites leaves out. Seen on a real instance: ten groups of `ShapeV2`, one task each,
+# two of them running and saying "Sufficient cookies available, waiting..." while a Target task
+# that waited for Shape cookies was served ("Generating ATC Header" in the harvesters' logs).
+HARVESTER_SITES = ("shapev2", "shape")
+
+
+@_tool(read_only=True, title="List the Shape harvesters")
+async def list_harvesters(instance: str | None = None, site: str | None = None) -> dict[str, Any]:
+    """The Shape harvesters of an instance (the app's Harvesters tab, Shape Harvesters): for each
+    one its group and task, the site it makes cookies for, its browser, cookies per task and proxy
+    group, whether it runs and what it says. `site` keeps the harvesters of one site ("Target").
+
+    A Shape harvester is a task: a task group of the site `ShapeV2` that holds one task, which the
+    app's list of sites leaves out. So the task tools work on it, by the `task` id given here:
+    start_tasks and stop_tasks start and stop it, edit_tasks changes its browser, its cookies per
+    task or its proxy group (site_schema("ShapeV2", mode) names the fields), task_log reads what
+    it did. A new harvester is made in the app: the API makes no task group for that site.
+    Captcha harvesters are not in the API.
+
+    One status read is spent on each harvester group (the API allows 60 a minute); at most 50
+    groups are read."""
+    inst = await _instance(instance)
+    groups = [_group_row(g) for g in await client().task_groups(inst)
+              if str(g.get("site") or "").lower() in HARVESTER_SITES and g.get("taskCount") != 0]
+    todo, rows = groups[:STATUS_READS], []
+    for start in range(0, len(todo), STATUS_BATCH):
+        for found in await asyncio.gather(*(_harvesters_of(inst, g) for g in todo[start:start + STATUS_BATCH])):
+            rows += found
+    if site:
+        rows = [r for r in rows if str(r.get("site") or "").lower() == site.strip().lower()]
+    by_site: dict[str, dict[str, int]] = {}
+    for r in rows:
+        count = by_site.setdefault(str(r.get("site") or ""), {"harvesters": 0, "running": 0})
+        count["harvesters"] += 1
+        count["running"] += 1 if r.get("running") else 0
+    out: dict[str, Any] = {"instance": inst, "harvesters": rows, "count": len(rows),
+                           "running": sum(1 for r in rows if r.get("running")), "bySite": by_site}
+    if len(groups) > len(todo):
+        out["groupsNotRead"] = len(groups) - len(todo)
+    return out
+
+
+async def _harvesters_of(inst: str, group: dict[str, Any]) -> list[dict[str, Any]]:
+    """One row for each task of a harvester group: what it is set to and what it says."""
+    page, statuses = await asyncio.gather(client().tasks(inst, group["id"], limit=20), client().statuses(inst, group["id"]))
+    said = {r.get("taskId"): r for r in statuses}
+    rows = []
+    for task in page.get("tasks", []):
+        full = await client().task(inst, task["id"])
+        details, status = full.get("details") or {}, said.get(task["id"]) or {}
+        rows.append({
+            "task": task["id"], "name": full.get("name"), "group": group["id"], "groupName": group.get("name"),
+            "mode": full.get("mode"), "site": details.get("siteName"), "browser": details.get("shapeBrowser"),
+            "cookiesPerTask": details.get("cookiesPerTask"), "cookieExpiration": details.get("cookieExpiration"),
+            "proxyGroup": full.get("checkoutSet") or None, "running": bool(status.get("isRunning")),
+            **({"type": status.get("type"), "message": status.get("message")} if status else {}),
+        })
+    return rows
+
+
 @_tool(read_only=True, title="List the tasks of a group")
 async def list_tasks(group: str, instance: str | None = None, q: str | None = None, limit: int = 50,
                      cursor: str | None = None) -> dict[str, Any]:
@@ -692,21 +756,22 @@ async def get_task(task_id: str, instance: str | None = None) -> dict[str, Any]:
 
 MAX_WAIT = 30  # seconds a status read may wait first; longer, and an MCP client may give the call up
 
-# What a task says while it is held up by something only the Stellar app can change. The API can
-# neither see nor start a harvester, so a status answer says what such a message means. "Waiting
-# for Shape Cookies (Init OTP Login)" and "Shape Ban (Init OTP Login) - retrying in 9s" were seen
-# on a real instance; Stellar's guide writes "Waiting for Shape Cookie" and names no status for a
-# captcha, so that pattern is a wide one. Each entry: the pattern, the verb for one task and for
-# several, and the rest of the sentence.
+# What a task says while it is held up by a harvester, and what such a message means. "Waiting
+# for Shape Cookies (Init OTP Login)", "Waiting for Shape Cookies (ATC)" and "Shape Ban (Init OTP
+# Login) - retrying in 9s" were seen on a real instance: the first for as long as no harvester
+# ran, the second for twelve seconds while two ran. Stellar's guide writes "Waiting for Shape
+# Cookie" and names no status for a captcha, so that pattern is a wide one. Each entry: the
+# pattern, the verb for one task and for several, and the rest of the sentence.
 _WAITS = (
     (re.compile(r"shape\s+cookie", re.IGNORECASE), "waits", "wait",
-     "for Shape cookies. A Shape harvester for the site has to be running in the Stellar app "
-     "(Harvesters, Shape Harvesters); the API can neither see nor start one."),
+     "for Shape cookies. With a Shape harvester for the site running, a few seconds of that are "
+     "normal. If it lasts, none may be running: list_harvesters shows them, and start_tasks starts "
+     "one (a Shape harvester is a task)."),
     (re.compile(r"shape\s+ban", re.IGNORECASE), "is", "are",
      "refused by the site's Shape protection (\"Shape Ban\") and will go on retrying. The cookies or "
      "the proxies are being rejected, and Stellar's guide says not to keep restarting a setup that "
-     "fails: stop the tasks, then change the proxy group or the browser of the Shape harvester in the "
-     "app (the API cannot), or give the tasks another checkout proxy group."),
+     "fails: stop the tasks, then change the Shape harvester's browser or proxy group (list_harvesters "
+     "names it, edit_tasks changes it) or give the tasks another checkout proxy group."),
     (re.compile(r"wait\w*\s+(?:for|on)\s+(?:a\s+)?captcha|captcha\s+harvester", re.IGNORECASE), "waits", "wait",
      "for a captcha. Where the site uses the app's own captcha harvesters, one has to be open in the "
      "Stellar app (Harvesters, Captcha Harvesters); the API can neither see nor open one."),
@@ -714,7 +779,7 @@ _WAITS = (
 
 
 def _waiting(rows: list[dict[str, Any]]) -> list[str]:
-    """One line for each thing that holds running tasks up and that only the app can change."""
+    """One line for each kind of harvester that running tasks are held up by."""
     hints = []
     for pattern, one, several, rest in _WAITS:
         n = sum(1 for r in rows if r.get("isRunning") and pattern.search(str(r.get("message") or "")))
