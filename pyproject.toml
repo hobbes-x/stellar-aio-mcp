@@ -1,6 +1,6 @@
 [project]
 name = "stellar-aio-mcp"
-version = "0.3.1"
+version = "0.3.2"
 description = "Unofficial MCP server and async Python client for the Stellar AIO Public API"
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,12 +14,14 @@ dependencies = [
 
 [project.urls]
 Repository = "https://github.com/hobbes-x/stellar-aio-mcp"
+Documentation = "https://github.com/hobbes-x/stellar-aio-mcp/wiki"
+Changelog = "https://github.com/hobbes-x/stellar-aio-mcp/blob/main/CHANGELOG.md"
 
 [project.scripts]
 stellar-aio-mcp = "stellar_aio_mcp.server:main"
 # A shorter name for the same server.
 stellar-mcp = "stellar_aio_mcp.server:main"
-# Checks the connector against your own instance; see "Check it against your own instance" in the README.
+# Checks the connector against your own instance; see the wiki page "Check your own instance".
 stellar-aio-mcp-check = "stellar_aio_mcp.livecheck:main"
 
 [dependency-groups]

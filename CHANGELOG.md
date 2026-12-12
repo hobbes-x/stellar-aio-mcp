@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.2
+
+- Documentation only; the server, the client and the check are as in 0.3.1.
+- The README is now a short start: what this is, the warning, a quick start, the settings and
+  the tools. The rest moved to the wiki (https://github.com/hobbes-x/stellar-aio-mcp/wiki), a
+  page for each subject: Setup, Using it, Harvesters, How settings are checked,
+  Troubleshooting, What was tested, Check your own instance, Python client, Development.
+- New there: which scope of the key each tool needs, how to update, a page on what an error or
+  a task's status means and what to do, and a page on the Python client.
+
 ## 0.3.1
 
 - `group_statuses` names the account a task is using (`account`: id, name, email, group). A task
