@@ -188,7 +188,13 @@ def test_made_up_values_fit_the_kind_of_field_and_leave_defaults_to_the_connecto
     assert made_up({"type": "time", "name": "cartSchedulerStart"}) == 1893456000 and made_up({"type": "check-input", "name": "discount"}) == "zz-mcp-check"
     assert made_up({"type": "bulk-csv", "name": "csvList", "required": True}) is None      # not a setting of a task
     assert made_up({"type": "mattel-rlc-confirm", "name": "addMattelMembership"}) is True
-    assert made_up({"type": "stanley-cashback-confirm", "name": "isRakuten"}) is None      # a kind whose form is not verified
+    assert made_up({"type": "stanley-cashback-confirm", "name": "isRakuten"}) is None      # tried for its own store only
+    assert made_up({"type": "some-later-kind", "name": "x"}) is None                       # a kind whose form is not verified
+    # A made-up text is left out when the field's own pattern refuses it. The one pattern seen so
+    # far comes empty from the API, and then the text is sent as before.
+    assert made_up({"type": "check-input", "name": "priceCheck", "pattern": r"^\d+-\d+$"}) is None
+    assert made_up({"type": "check-input", "name": "priceCheck", "pattern": {}, "patternError": "Must be a price range like 100-500"}) == "zz-mcp-check"
+    assert made_up({"type": "input", "name": "sku", "pattern": r"^\d+$"}) == "00000001"
     # Every made-up value is one the connector itself takes as it is.
     for kind, name in (("daytime", "startTime"), ("daytime", "endTime"), ("datetime", "startDate"), ("time", "cartSchedulerStart"), ("check-input", "discount")):
         field = {"type": kind, "name": name}

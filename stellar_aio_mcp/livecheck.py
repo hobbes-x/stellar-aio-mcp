@@ -64,7 +64,13 @@ def exposed(node: Any, found: set[str] | None = None) -> set[str]:
 
 
 def made_up(field: dict[str, Any], account: str | None = None) -> Any:
-    """A harmless value for a field, or None to leave it out (the connector fills in a default)."""
+    """A harmless value for a field, or None to leave it out (the connector fills in a default).
+    A made-up text that the field's own pattern refuses is left out too."""
+    value = _made_up(field, account)
+    return None if isinstance(value, str) and fields.refused_by_pattern(field, value) else value
+
+
+def _made_up(field: dict[str, Any], account: str | None) -> Any:
     kind, low = field.get("type"), str(field.get("name")).lower()
     if "defaultValue" in field:
         return None
@@ -112,7 +118,11 @@ def made_up(field: dict[str, Any], account: str | None = None) -> Any:
         return "01/01/2030 12:00:00 AM" if "start" in low else "01/02/2030 12:00:00 AM"
     if kind == "time":
         return 1893456000       # 2030-01-01 00:00:00 UTC, as epoch seconds
-    return None                 # a CSV list is not a setting; a kind whose form is not verified is not sent
+    # A CSV list is not a setting, and a kind whose form is not verified is not sent. Nor is the
+    # switch of one Shopify store ("Use Rakuten?", `stanley-cashback-confirm`): true is its verified
+    # form, seen on a task for that store. This check makes tasks for a made-up store, and whether
+    # the app keeps the switch there was not tried.
+    return None
 
 
 def settings_for(spec: dict[str, Any], account: str | None = None) -> dict[str, Any]:

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import subprocess
 
@@ -228,6 +229,24 @@ async def test_statuses_say_when_tasks_wait_for_a_harvester(tools, api):
     assert hints[1].startswith("1 running task waits for a captcha.") and "can neither see nor open one" in hints[1]
 
 
+async def test_statuses_say_when_the_app_took_a_start_and_did_not_run_the_task(tools, api):
+    """Seen on a real instance: a task of a mode its site no longer lists. The start answered with
+    a plain success, and a second later the task said "Invalid Mode" and was not running."""
+    groups(api)
+    rows = [{"taskId": "a", "isRunning": False, "type": "ERROR", "message": "Invalid Mode"},
+            {"taskId": "b", "isRunning": False, "type": "ERROR", "message": "invalid mode "},
+            {"taskId": "c", "isRunning": False, "type": "ERROR", "message": "Invalid Mode of payment"},
+            {"taskId": "d", "isRunning": False, "type": "STOP", "message": "Stopped"}]
+    statuses = api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(rows))
+    hints = (await tools.group_statuses("g1"))["hints"]
+    assert len(hints) == 1 and hints[0].startswith('2 tasks say "Invalid Mode" and did not run:')
+    assert "site_schema(site)" in hints[0] and "without an error" in hints[0]
+    statuses.mock(return_value=ok(rows[:1]))
+    assert (await tools.group_statuses("g1"))["hints"][0].startswith('1 task says "Invalid Mode" and did not run:')
+    statuses.mock(return_value=ok(rows[2:]))
+    assert "hints" not in await tools.group_statuses("g1")
+
+
 async def test_statuses_say_when_tasks_are_refused_by_shape(tools, api):
     """Seen on a real instance: a task that had its cookies went round and round between "Init OTP
     Login" and "Shape Ban", several times a minute, until someone stopped it."""
@@ -295,6 +314,218 @@ async def test_the_harvesters_of_one_site(tools, api):
     assert [h["task"] for h in out["harvesters"]] == ["t1"] and out["bySite"] == {"Target": {"harvesters": 1, "running": 1}}
     api.get(f"/instances/{INST}/task-groups").mock(return_value=ok(GROUPS))
     assert await tools.list_harvesters() == {"instance": INST, "harvesters": [], "count": 0, "running": 0, "bySite": {}}
+
+
+async def test_a_status_passes_on_the_event_keys_the_api_description_does_not_list(tools, api):
+    """`cartEvents` and `declineEvents` were seen by name on the status of a running task; the API's
+    description lists neither, and what they hold was not recorded. So they go out as they come,
+    and `checkoutEvents` with them, when they hold anything."""
+    groups(api)
+    rows = [{"taskId": "a", "isRunning": True, "type": "INFO", "message": "Submitting Checkout",
+             "cartEvents": 2, "declineEvents": [{"at": 1}], "checkoutEvents": 0, "somethingElse": "dropped"},
+            {"taskId": "b", "isRunning": True, "type": "INFO", "message": "Checked Out!", "checkoutEvents": 1, "cartEvents": []},
+            {"taskId": "c", "isRunning": False, "type": "STOP", "message": "Stopped"}]
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(rows))
+    first, second, third = (await tools.group_statuses("g1"))["tasks"]
+    assert first == {"taskId": "a", "isRunning": True, "type": "INFO", "message": "Submitting Checkout",
+                     "cartEvents": 2, "declineEvents": [{"at": 1}]}
+    assert second["checkoutEvents"] == 1 and "cartEvents" not in second
+    assert third == {"taskId": "c", "isRunning": False, "type": "STOP", "message": "Stopped"}
+
+
+# ---- a start on a site that uses Shape harvesters ---------------------------------------------
+SHAPE_V2 = {"site": "shapev2", "modes": {mode: {"taskParams": [
+    {"type": "list", "name": "siteName", "required": True, "choices": ["Target", "Bandai"]},
+    {"type": "list", "name": "shapeBrowser", "required": True, "choices": ["Chrome", "Firefox"]}]} for mode in ("gen", "gen-experimental")}}
+SHAPE = {"site": "shape", "modes": {"gen": {"taskParams": [
+    {"type": "list", "name": "siteName", "required": True, "choices": ["Target", "SportchekCa"]}]}}}
+RUNNING = [{"taskId": "t1", "isRunning": True, "type": "INFO", "message": "Sufficient cookies available, waiting..."}]
+NOT_RUNNING = [{"taskId": "t1", "isRunning": False, "type": "STOP", "message": "Stopped"}]
+
+
+def shape_harvesters(api, target_runs=True):
+    """The two harvesters of `harvesters` (one for Target, running or not; one for Bandai, not
+    running), the schemas that say which sites a harvester can be made for, and starts that the
+    app takes. Returns the routes whose calls the tests count: the statuses of the two harvester
+    groups, and the two schemas."""
+    harvesters(api)
+    busy = api.get(f"/instances/{INST}/task-groups/h1/statuses").mock(return_value=ok(RUNNING if target_runs else NOT_RUNNING))
+    quiet = api.get(f"/instances/{INST}/task-groups/h2/statuses").mock(return_value=ok([]))
+    schemas = (api.get(f"/instances/{INST}/schema/shapev2").mock(return_value=ok(SHAPE_V2)),
+               api.get(f"/instances/{INST}/schema/shape").mock(return_value=ok(SHAPE)))
+    for group in ("g1", "g2", "h2"):
+        for action in ("start", "restart", "stop"):
+            api.post(f"/instances/{INST}/task-groups/{group}/{action}").mock(return_value=ok({"ok": True}))
+    return busy, quiet, schemas
+
+
+HARVESTER_TASK = {"id": "t1", "name": "h1", "mode": "gen-experimental", "site": "ShapeV2", "checkoutSet": "ISP B",
+                  "details": {"siteName": "Target", "cookieExpiration": "300000", "cookiesPerTask": "3", "shapeBrowser": "Firefox"}}
+
+
+async def test_a_start_says_when_no_shape_harvester_for_the_site_is_running(tools, api):
+    """A task that needs Shape cookies waits without end while no harvester for its site runs, and
+    the answer to a start said nothing of it. The start is sent all the same."""
+    busy, quiet, _ = shape_harvesters(api, target_runs=False)
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"] and result["action"] == "start" and result["tasks"] == "all"
+    assert len(result["hints"]) == 1
+    assert result["hints"][0].startswith("No Shape harvester for target is running (2 harvester groups read). ")
+    assert "Waiting for Shape Cookies" in result["hints"][0] and "list_harvesters" in result["hints"][0] and "start_tasks" in result["hints"][0]
+    assert busy.call_count == 1 and quiet.call_count == 1          # one status read for each harvester group
+    again = await tools.restart_tasks(group="g1")
+    assert again["ok"] and again["hints"][0].startswith("No Shape harvester for target is running")
+    stopped = await tools.stop_tasks(group="g1")
+    assert stopped["ok"] and "hints" not in stopped and busy.call_count == 2    # a stop reads no harvester
+    # A harvester group deleted since the groups were listed is no reason to say less.
+    quiet.mock(return_value=fail(404, "not_found", "No such group"))
+    assert (await tools.start_tasks(group="g1"))["hints"][0].startswith("No Shape harvester for target is running (2 harvester groups read). ")
+
+
+async def test_a_start_says_nothing_while_a_harvester_for_the_site_runs_and_does_not_look_again_for_a_minute(tools, api):
+    busy, quiet, _ = shape_harvesters(api)
+    task = api.get(f"/instances/{INST}/tasks/t1").mock(return_value=ok(HARVESTER_TASK))
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"] and "hints" not in result
+    assert (busy.call_count, quiet.call_count, task.call_count) == (1, 1, 1)
+    # Seen running a moment ago: the next start spends no status read on it.
+    busy.mock(return_value=ok(NOT_RUNNING))
+    assert "hints" not in await tools.start_tasks(group="g1") and busy.call_count == 1
+    # A minute later it is looked at again.
+    server._harvester_seen[(INST, "target")] -= 61
+    assert (await tools.start_tasks(group="g1"))["hints"][0].startswith("No Shape harvester for target is running")
+    assert busy.call_count == 2
+    # And after a stop or a restart of anything, which may have been the harvester.
+    busy.mock(return_value=ok(RUNNING))
+    assert "hints" not in await tools.start_tasks(group="g1") and busy.call_count == 3
+    await tools.stop_tasks(group="h2")
+    busy.mock(return_value=ok(NOT_RUNNING))
+    assert "hints" in await tools.start_tasks(group="g1") and busy.call_count == 4
+
+
+async def test_reading_the_harvesters_stops_at_the_first_one_that_runs_for_the_site(tools, api, monkeypatch):
+    busy, quiet, _ = shape_harvesters(api)
+    monkeypatch.setattr(server, "STATUS_BATCH", 1)
+    assert "hints" not in await tools.start_tasks(group="g1")
+    assert busy.call_count == 1 and quiet.call_count == 0
+
+
+async def test_a_start_on_a_site_no_harvester_can_be_made_for_reads_no_harvester(tools, api):
+    busy, quiet, schemas = shape_harvesters(api)
+    for _ in range(2):
+        result = await tools.start_tasks(group="g2")            # Walmart
+        assert result["ok"] and "hints" not in result
+    assert busy.call_count == 0 and quiet.call_count == 0
+    assert [route.call_count for route in schemas] == [1, 1]    # the sites are asked for once, not at every start
+    # Starting a harvester is a start on the site ShapeV2: nothing to look for either.
+    result = await tools.start_tasks(group="h2")
+    assert result["ok"] and "hints" not in result and busy.call_count == 0
+
+
+async def test_a_start_by_task_id_reads_the_site_of_the_tasks_it_started(tools, api):
+    busy, quiet, _ = shape_harvesters(api, target_runs=False)
+    api.post(f"/instances/{INST}/tasks/x1/start").mock(return_value=ok({"ok": True}))
+    api.post(f"/instances/{INST}/tasks/x2/start").mock(return_value=fail(404, "not_found", "No such task"))
+    one = api.get(f"/instances/{INST}/tasks/x1").mock(return_value=ok({"id": "x1", "site": "Target", "mode": "shipping", "details": {"password": "never passed on"}}))
+    two = api.get(f"/instances/{INST}/tasks/x2").mock(return_value=ok({"id": "x2", "site": "Target"}))
+    result = await tools.start_tasks(task_ids=["x1", "x2"])
+    assert result["done"] == ["x1"] and result["failed"][0]["taskId"] == "x2"
+    assert result["hints"][0].startswith("No Shape harvester for Target is running (2 harvester groups read).")
+    assert one.call_count == 1 and two.call_count == 0 and "never passed on" not in json.dumps(result)
+    # A harvester started by its task id: its site is ShapeV2, and nothing is said.
+    api.post(f"/instances/{INST}/tasks/t2/start").mock(return_value=ok({"ok": True}))
+    assert "hints" not in await tools.start_tasks(task_ids=["t2"])
+    # Nothing started, nothing read.
+    assert "hints" not in await tools.start_tasks(task_ids=["x2"]) and two.call_count == 0
+
+
+async def test_a_start_says_when_the_instance_has_no_shape_harvester_at_all(tools, api):
+    _, _, schemas = shape_harvesters(api)
+    groups(api)                                                  # the two task groups, and no harvester group
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"]
+    assert result["hints"][0].startswith("No Shape harvester for target is running: the instance has no Shape harvester.")
+
+
+async def test_an_app_without_the_harvester_schemas_gets_no_hint_and_is_not_asked_again(tools, api):
+    busy, quiet, schemas = shape_harvesters(api)
+    for route in schemas:
+        route.mock(return_value=fail(404, "not_found", "Unknown site"))
+    for _ in range(2):
+        assert "hints" not in await tools.start_tasks(group="g1")
+    assert [route.call_count for route in schemas] == [1, 1] and busy.call_count == 0
+
+
+async def test_a_look_at_the_harvesters_that_goes_wrong_never_fails_the_start(tools, api, monkeypatch):
+    """The start has been sent by then. An error in its place would have the caller send it again."""
+    busy, quiet, schemas = shape_harvesters(api, target_runs=False)
+    start = api.post(f"/instances/{INST}/task-groups/g1/start").mock(return_value=ok({"ok": True}))
+    # A status read the API refuses.
+    busy.mock(return_value=fail(429, "rate_limited", "Too many status reads"))
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"]
+    assert result["hints"][0].startswith("Whether a Shape harvester for target runs was not found out: a status read answered "
+                                         "rate_limited. 1 of 2 harvester groups were read, and none of them was seen to run for target.")
+    # A harvester's task that cannot be read: the harvester runs, and which site it serves is not known.
+    busy.mock(return_value=ok([{"taskId": "t1", "isRunning": True, "type": "INFO", "message": "Starting"}]))
+    api.get(f"/instances/{INST}/tasks/t1").mock(return_value=fail(504, "instance_timeout", "The app did not answer"))
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"] and "a harvester's task could not be read (instance_timeout)" in result["hints"][0]
+    # The sites cannot be read: nothing is known, so nothing is said, and it is asked again next time.
+    for route in schemas:
+        route.mock(return_value=fail(503, "unavailable", "Busy"))
+    server._shape_sites_cache.clear()
+    server._schema_cache.clear()
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"] and "hints" not in result and not server._shape_sites_cache
+    # Anything else at all.
+    async def broken(*args, **kwargs):
+        raise RuntimeError("a bug")
+    monkeypatch.setattr(server, "_harvester_hints", broken)
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"] and "hints" not in result and start.call_count == 4
+
+
+async def test_a_look_at_the_harvesters_keeps_the_answer_to_a_start_back_for_a_limited_time_only(tools, api, monkeypatch):
+    shape_harvesters(api, target_runs=False)
+
+    async def hangs(instance, group):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server._client, "statuses", hangs)
+    monkeypatch.setattr(server, "HARVESTER_WAIT", 0.05)
+    result = await asyncio.wait_for(tools.start_tasks(group="g1"), 5)
+    assert result["ok"]
+    assert result["hints"][0].startswith("Whether a Shape harvester for target runs could not be read in time. ")
+
+
+async def test_the_look_at_the_harvesters_spends_a_limited_number_of_status_reads_a_minute(tools, api, monkeypatch):
+    busy, quiet, _ = shape_harvesters(api, target_runs=False)
+    monkeypatch.setattr(server, "HARVESTER_READS", 2)
+    assert (await tools.start_tasks(group="g1"))["hints"][0].startswith("No Shape harvester for target is running")
+    result = await tools.start_tasks(group="g1")
+    assert result["ok"] and busy.call_count == 1 and quiet.call_count == 1
+    assert result["hints"][0].startswith("Whether a Shape harvester for target runs was not found out: this check spends at most 2 "
+                                         "status reads a minute and has spent them. 0 of 2 harvester groups were read")
+    server._harvester_spent[:] = [at - 61 for at in server._harvester_spent]      # a minute later
+    assert (await tools.start_tasks(group="g1"))["hints"][0].startswith("No Shape harvester for target is running")
+    assert busy.call_count == 2
+
+
+async def test_a_harvesters_browser_outside_the_choices_is_refused_and_the_refusal_says_how_to_send_it(tools, api):
+    """Seen on a real instance: a harvester held a browser its schema's choices did not name, chosen
+    in the app. To set such a value the check has to be switched off, and the refusal says so."""
+    shape_harvesters(api)
+    api.get(f"/instances/{INST}/schema/ShapeV2").mock(return_value=ok(SHAPE_V2))     # asked for as the task spells its site
+    patch = api.patch(f"/instances/{INST}/tasks/t1").mock(return_value=ok({"ok": True}))
+    with pytest.raises(ToolError) as caught:
+        await tools.edit_tasks(["t1"], details={"shapeBrowser": "Arc"})
+    text = str(caught.value)
+    assert "Nothing was sent" in text and "shapeBrowser: 'Arc' is not one of its choices: Chrome, Firefox" in text
+    assert "strict=false sends unknown names and choices" in text and patch.call_count == 0
+    result = await tools.edit_tasks(["t1"], details={"shapeBrowser": "Arc"}, strict=False)
+    assert json.loads(patch.calls.last.request.content) == {"details": {"shapeBrowser": "Arc"}}
+    assert result["notes"] == ["shapeBrowser: 'Arc' is not among the schema's choices; sent as given"]
 
 
 async def test_statuses_can_wait_a_few_seconds_first(tools, api, no_sleep):
@@ -884,6 +1115,38 @@ async def test_strict_off_sends_unknown_names_choices_and_modes_as_given(tools, 
     result = await tools.create_tasks("m1", "brand-new-mode", details={"anything": 1}, strict=False)
     assert json.loads(route.calls.last.request.content) == {"mode": "brand-new-mode", "details": {"anything": 1}}
     assert "not in the schema" in result["notes"][0]
+
+
+async def test_a_text_is_checked_against_the_pattern_of_its_field_when_the_schema_gives_one(tools, api):
+    """Seen on a real instance: the one field with a pattern (Shopify's Price Check) comes with an
+    empty object for it, and only `patternError` says what it wants. Then nothing can be checked,
+    and the answer passes the form's message on. A pattern given as text is checked."""
+    price = {"type": "check-input", "name": "priceCheck", "message": "Price Check", "required": False,
+             "pattern": {}, "patternError": "Must be a price range like 100-500"}
+    schema = {"site": "Macys", "modes": {"monitor": {"taskParams": [{"type": "input", "name": "sku", "required": True}, price]}}}
+    route = macys(api)
+    served = api.get(f"/instances/{INST}/schema/Macys").mock(return_value=ok(schema))
+    result = await tools.create_tasks("m1", "monitor", details={"sku": "1", "priceCheck": "cheap"})
+    assert json.loads(route.calls.last.request.content)["details"] == {"sku": "1", "priceCheck": "cheap"}
+    assert result["notes"] == ["priceCheck: the app's form checks this text against a pattern that could not be read from the "
+                               'schema, so it was not checked here. The form says: "Must be a price range like 100-500"']
+    field = (await tools.site_schema("Macys", mode="monitor"))["taskParams"][1]
+    assert field["sendAs"].endswith('The app\'s form checks it against a pattern and says: "Must be a price range like 100-500"')
+    # The same field with a pattern that can be read.
+    served.mock(return_value=ok({**schema, "modes": {"monitor": {"taskParams": [schema["modes"]["monitor"]["taskParams"][0],
+                                                                               {**price, "pattern": r"^\d+-\d+$"}]}}}))
+    server._schema_cache.clear()
+    with pytest.raises(ToolError) as caught:
+        await tools.create_tasks("m1", "monitor", details={"sku": "1", "priceCheck": "cheap"})
+    text = str(caught.value)
+    assert "Nothing was sent. priceCheck: Must be a price range like 100-500 (got 'cheap'" in text
+    assert "strict=false sends unknown names and choices, and a text its field's pattern refuses, as given" in text
+    assert route.call_count == 1
+    result = await tools.create_tasks("m1", "monitor", details={"sku": "1", "priceCheck": "100-500"})
+    assert "notes" not in result and route.call_count == 2
+    result = await tools.create_tasks("m1", "monitor", details={"sku": "1", "priceCheck": "cheap"}, strict=False)
+    assert json.loads(route.calls.last.request.content)["details"]["priceCheck"] == "cheap"
+    assert result["notes"] == ["priceCheck: 'cheap' does not match the schema's pattern (Must be a price range like 100-500); sent as given"]
 
 
 async def test_a_mode_the_site_does_not_have_is_refused_with_the_modes_there(tools, api):

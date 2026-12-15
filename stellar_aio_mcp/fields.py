@@ -8,16 +8,22 @@ meant. So before anything is sent, every field is looked up in the site's schema
 
 - a name the mode does not have is refused, with the nearest names;
 - a value of a `list` or `multilist` field must be one of its choices (case does not matter);
+- a text must match its field's `pattern`, when the schema gives one that can be read (see
+  `_pattern`: the one field that has a pattern today comes with an empty one);
 - each value is put in the form the app's own New Task form stores for that kind of field;
 - fields the form starts with a value for (`defaultValue`) are filled in when left out, because
   the API does not fill them in.
 - a field the app's form would hide for the other values given (`showWhen`, `hideWhen`) gets a
   note: the app drops it.
 
-`strict=False` lets unknown names and choices through, for an app newer than its schema.
+`strict=False` lets unknown names and choices through, and a text its pattern refuses, for an app
+newer than its schema; a note names each choice and text that went through that way.
 
-The forms were read from tasks made in the app. A kind for which no such task was at hand is not
-in SEND_AS: its values are sent as given, and a note says so (UNVERIFIED).
+The forms were read from tasks made in the app. One was checked the other way round (Shopify's
+"Use Rakuten?": a task made here with a plain true showed the box ticked in the app, and read back
+as true). A kind for which there is neither is not in SEND_AS: its values are sent as given, and a
+note says so (UNVERIFIED). Every kind of the schemas seen so far is in SEND_AS; the note is there
+for a kind a later schema brings.
 
 Times come in three kinds, each read from a task made in the app on a US-English computer:
 `daytime` (Start Time, End Time) is a list holding one text, weekday and time, ["Tuesday
@@ -43,6 +49,7 @@ SEND_AS = {
     "number": "a number",
     "confirm": "true or false",
     "mattel-rlc-confirm": "true or false",   # Shopify's "Add Membership?"; the club is a field of its own
+    "stanley-cashback-confirm": "true or false",   # Shopify's "Use Rakuten?"
     "list": "one of `choices`",
     "segmented": "one of `choices`",
     "multilist": "a list of `choices`",
@@ -57,6 +64,7 @@ SEND_AS = {
     "bulk-csv": "not a setting: give the lines to create_tasks as `csv_list`, one task per line, columns as in `choices`",
 }
 UNVERIFIED = "not verified: copy the form from a task made in the app (get_task)"
+_SWITCHES = ("confirm", "mattel-rlc-confirm", "stanley-cashback-confirm")   # a box that is ticked or not
 _YES = {"true", "yes", "on", "1"}
 _NO = {"false", "no", "off", "0"}
 _NUMBER = re.compile(r"-?(\d+(\.\d*)?|\.\d+)")
@@ -76,7 +84,12 @@ class FieldProblems(Exception):
 
 
 def send_as(field: dict[str, Any]) -> str:
-    return SEND_AS.get(str(field.get("type")), UNVERIFIED)
+    """How to write the field's value. A field with a pattern also gets what the app's form says
+    of a text that does not match it (`patternError`), which is the only description of the
+    pattern there is while the API sends the pattern itself empty."""
+    how = SEND_AS.get(str(field.get("type")), UNVERIFIED)
+    said = field.get("patternError")
+    return f'{how}. The app\'s form checks it against a pattern and says: "{said}"' if isinstance(said, str) and said.strip() else how
 
 
 def find_mode(modes: dict[str, Any], mode: str) -> str | None:
@@ -122,6 +135,18 @@ def shape(spec: dict[str, Any], details: dict[str, Any] | None, *, strict: bool 
         if shaped is _DROP:
             notes.append(f"{name}: empty, left out")
             continue
+        if field.get("pattern") is not None and isinstance(shaped, str) and shaped:
+            said = field.get("patternError")
+            said = said.strip() if isinstance(said, str) and said.strip() else "It does not match the field's pattern"
+            pattern = _pattern(field)
+            if pattern is None:
+                notes.append(f"{name}: the app's form checks this text against a pattern that could not be read from "
+                             f'the schema, so it was not checked here. The form says: "{said}"')
+            elif not pattern.search(shaped):
+                if strict:
+                    problems.append(f"{name}: {said} (got {shaped!r}; the schema's pattern is {pattern.pattern})")
+                    continue
+                notes.append(f"{name}: {shaped!r} does not match the schema's pattern ({said}); sent as given")
         if (shaped != value or type(shaped) is not type(value)) and not _only_options(field, value, shaped):
             notes.append(f"{name}: put in the app's form")
         if str(field.get("type")) not in SEND_AS:
@@ -259,7 +284,7 @@ def _conditions(cond: dict[str, Any] | str) -> str:
 def _one(field: dict[str, Any], value: Any, strict: bool, creating: bool, zone: tzinfo | None = None) -> Any:
     kind = str(field.get("type"))
     if value is None or (isinstance(value, str) and not value.strip()):
-        if kind in ("number", "confirm", "mattel-rlc-confirm", "input", "list", "segmented", "account", "shopify-sites", "check-input", "datetime"):
+        if kind in ("number", *_SWITCHES, "input", "list", "segmented", "account", "shopify-sites", "check-input", "datetime"):
             # Nothing given. A new task simply does not have the field; on an edit the app's own
             # form stores an empty text, which is how it writes "not set".
             return _DROP if creating else ""
@@ -269,7 +294,7 @@ def _one(field: dict[str, Any], value: Any, strict: bool, creating: bool, zone: 
         return value
     if kind == "number":
         return _number(value)
-    if kind in ("confirm", "mattel-rlc-confirm"):
+    if kind in _SWITCHES:
         return _yes_no(value)
     if kind in ("input", "shopify-sites", "account", "check-input"):
         return _text(value)
@@ -359,9 +384,50 @@ def _seconds(value: Any, zone: tzinfo | None) -> int:
     return int(moment.timestamp())
 
 
+_JS_FLAGS = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL}
+
+
+def _pattern(field: dict[str, Any]) -> re.Pattern[str] | None:
+    """The field's `pattern` as Python reads it; None when it cannot be used.
+
+    Seen on a real instance: one field has a pattern (Shopify's Price Check, in two modes), and the
+    API sends it as an empty object, `{}`, which is what a regular expression of JavaScript becomes
+    in JSON. Only `patternError` says what it wants ("Must be a price range like 100-500"). So this
+    reads what a later version may send: the pattern as text, bare or written `/.../flags`. What
+    Python cannot compile is not used either: the two languages do not write every pattern alike.
+    It is searched for, not matched from end to end, which is how JavaScript tests a text, and a
+    digit or a word character is an ASCII one, as there."""
+    given = field.get("pattern")
+    if not isinstance(given, str) or not given.strip():
+        return None
+    source, flags = given, re.ASCII
+    literal = re.fullmatch(r"/(.+)/([a-z]*)", given, re.DOTALL)
+    if literal:
+        source = literal.group(1)
+        for letter in literal.group(2):
+            flags |= _JS_FLAGS.get(letter, 0)
+    try:
+        return re.compile(source, flags)
+    except (re.error, RecursionError, OverflowError):
+        return None
+
+
+def refused_by_pattern(field: dict[str, Any], text: str) -> bool:
+    """True when the field has a pattern that can be read and the text does not match it."""
+    pattern = _pattern(field)
+    return bool(pattern and not pattern.search(text))
+
+
 def _unlike(field: dict[str, Any], shaped: Any) -> str:
-    """Why a time is not in the form the app was seen to write; empty when it is, or is not a time."""
+    """Why a value sent without the checks is not what the schema describes: a choice it does not
+    list, a time not in the form the app was seen to write. Empty when there is nothing to say."""
     kind = str(field.get("type"))
+    if kind in ("list", "segmented", "multilist"):
+        choices = _choices(field)
+        given = [e.get("value") if isinstance(e, dict) else e for e in shaped] if isinstance(shaped, list) else [shaped]
+        off = [g for g in given if choices and g not in ("", None) and g not in choices]
+        if off:
+            return f"{', '.join(repr(g) for g in off)} {'is' if len(off) == 1 else 'are'} not among the schema's choices"
     if kind == "daytime" and not all(isinstance(e, str) and _daytime(e) for e in shaped):
         return 'not the form the app writes, ["Tuesday 12:00:00 AM"]'
     if kind == "datetime" and not (isinstance(shaped, str) and _datetime(shaped)):

@@ -57,7 +57,8 @@ Some sites need a Shape harvester (Stellar's guide names Target, Bandai and Spor
 app's Shape harvesters are tasks too: list_harvesters shows each one, the site it serves and
 whether it runs; start_tasks and stop_tasks start and stop one, edit_tasks changes its browser,
 cookies per task or proxy group. Before starting tasks that sign in or check out on such a site,
-see that a harvester for it runs. Without one a task waits ("Waiting for Shape Cookies"; a few
+see that a harvester for it runs: start_tasks and restart_tasks start the tasks all the same, and
+say under `hints` when none does. Without one a task waits ("Waiting for Shape Cookies"; a few
 seconds of that are normal); with cookies the site refuses it retries ("Shape Ban"). The status
 tools say so under `hints`. Captcha harvesters are not in the API: ask the user about those."""
 
@@ -543,7 +544,8 @@ async def _shape_details(inst: str, site: str | None, mode: str, details: dict[s
                                      where=f"{data.get('site', site)}/{found}", zone=_zone())
     except fields.FieldProblems as exc:
         raise ToolError("Nothing was sent. " + " | ".join(exc.problems) + ". site_schema(site, mode) shows every "
-                        "field and how to write it; strict=false sends unknown names and choices as given.") from None
+                        "field and how to write it; strict=false sends unknown names and choices, and a text its "
+                        "field's pattern refuses, as given.") from None
     for field in spec.get("taskParams") or []:
         name = field.get("name")
         if field.get("type") == "tags" and isinstance(shaped.get(name), list):
@@ -755,6 +757,11 @@ async def get_task(task_id: str, instance: str | None = None) -> dict[str, Any]:
 
 
 MAX_WAIT = 30  # seconds a status read may wait first; longer, and an MCP client may give the call up
+# Keys of a status that the API's description (1.0.0) does not list. `cartEvents` and
+# `declineEvents` were seen, by name, on the status of a running task seconds after its start;
+# what they held was not recorded, and stopped tasks read later had neither. They are passed on
+# as the API gives them, and so is `checkoutEvents`, a third of that pattern, should it come.
+STATUS_EVENTS = ("cartEvents", "checkoutEvents", "declineEvents")
 
 # What a task says while it is held up by a harvester, and what such a message means. "Waiting
 # for Shape Cookies (Init OTP Login)", "Waiting for Shape Cookies (ATC)" and "Shape Ban (Init OTP
@@ -778,13 +785,29 @@ _WAITS = (
 )
 
 
+# What a task says when the app took its start and did not run it. "Invalid Mode" was seen (type
+# ERROR, within a second, the task not running) on a task of a mode that its site's schema no
+# longer lists; the answer to the start itself was a plain success.
+_NOT_RUN = (
+    (re.compile(r"^\s*invalid\s+mode\s*$", re.IGNORECASE), "says", "say",
+     '"Invalid Mode" and did not run: the app has no such mode for the site any more (seen on a task of '
+     "a mode the site's schema no longer lists). The start is taken without an error all the same. "
+     "site_schema(site) lists the modes the site has now."),
+)
+
+
 def _waiting(rows: list[dict[str, Any]]) -> list[str]:
-    """One line for each kind of harvester that running tasks are held up by."""
+    """One line for each kind of harvester that running tasks are held up by, and one for tasks
+    that the app took a start for and did not run."""
     hints = []
     for pattern, one, several, rest in _WAITS:
         n = sum(1 for r in rows if r.get("isRunning") and pattern.search(str(r.get("message") or "")))
         if n:
             hints.append(f"{n} running task{' ' + one if n == 1 else 's ' + several} {rest}")
+    for pattern, one, several, rest in _NOT_RUN:
+        n = sum(1 for r in rows if not r.get("isRunning") and pattern.search(str(r.get("message") or "")))
+        if n:
+            hints.append(f"{n} task{' ' + one if n == 1 else 's ' + several} {rest}")
     return hints
 
 
@@ -797,7 +820,9 @@ async def group_statuses(group: str, instance: str | None = None, only_running: 
     little, and a few seconds later they say what they found. `hints` is there when running tasks
     wait for a harvester or are refused by the site's Shape protection, and says what to do. A row
     has `account` (id, name, email, group) when the task is using an account: a task made without
-    one gets an account from the app, by its profile's email, and this is where it shows which."""
+    one gets an account from the app, by its profile's email, and this is where it shows which.
+    A row can also have `cartEvents`, `checkoutEvents` or `declineEvents`: the API's description
+    does not list them, so they are passed on as the API gives them, when they hold anything."""
     if not 0 <= wait_seconds <= MAX_WAIT:
         raise ToolError(f"wait_seconds is a number from 0 to {MAX_WAIT}. Nothing was read.")
     inst = await _instance(instance)
@@ -819,6 +844,7 @@ async def group_statuses(group: str, instance: str | None = None, only_running: 
         **({"hints": hints} if hints else {}),
         "byMessage": [{"type": t, "message": m, "tasks": n} for (t, m), n in counts.most_common(20)],
         "tasks": [{**{k: r[k] for k in keep if r.get(k) not in (None, "")},
+                   **{k: r[k] for k in STATUS_EVENTS if r.get(k) not in (None, "", 0, [], {})},
                    **({"account": using[r["runtimeAccountId"]]} if r.get("runtimeAccountId") else {})} for r in page],
         "more": max(0, len(shown) - max(0, limit)),
     }
@@ -1208,15 +1234,155 @@ async def _shape_for_edit(inst: str, task_ids: list[str], mode: str | None, deta
     return out, notes
 
 
+# ---- a start on a site that uses Shape harvesters ----------------------------------------------
+# A task of such a site that needs Shape cookies waits without end while no harvester for the site
+# runs, and nothing in the answer to a start says so. So after a start the harvesters are looked
+# at, and the answer says when none for the site runs. It never holds a start back or refuses one:
+# the start is sent first, and whatever goes wrong afterwards is a line in the answer.
+# The cost is one status read for each harvester group (the API allows a key 60 a minute), so:
+# nothing is read for a site no harvester can be made for; reading stops at the first harvester
+# found running for the site; one found running is taken to run for the next minute; and the
+# check spends at most half of the minute's status reads, so that the calls after it are not
+# kept waiting.
+HARVESTER_SEEN_FOR = 60.0   # seconds a harvester seen running is taken to be running still
+HARVESTER_READS = 30        # status reads a minute this check may spend
+HARVESTER_WAIT = 15.0       # seconds the answer to a start may be kept back by this check (ten groups took five)
+_shape_sites_cache: dict[str, tuple[float, dict[str, str]]] = {}
+_harvester_seen: dict[tuple[str, str], float] = {}     # (instance, site in lower case) -> when one was seen running
+_harvester_spent: list[float] = []                     # when this check spent a status read
+_NO_HARVESTER = ('Tasks of this site that need Shape cookies wait ("Waiting for Shape Cookies") until one runs; '
+                 "Stellar's guide says which modes need them. list_harvesters shows the harvesters, and start_tasks "
+                 "starts one (a Shape harvester is a task).")
+
+
+async def _shape_sites(inst: str) -> dict[str, str]:
+    """The sites a Shape harvester can be made for, in lower case and as the schema spells them:
+    the choices of `siteName` in the schemas of the harvester sites (seen: Target and Bandai in
+    one, Target and SportchekCa in the other, which are the three Stellar's guide names). Kept
+    for five minutes, and so is "none": an app that has no such schema is not asked again at
+    every start. An answer cut short by an error other than `not_found` is not kept."""
+    hit = _shape_sites_cache.get(inst)
+    if hit and time.monotonic() - hit[0] < 300:
+        return hit[1]
+    sites: dict[str, str] = {}
+    whole = True
+    for data in await asyncio.gather(*(_schema(inst, name) for name in HARVESTER_SITES), return_exceptions=True):
+        if isinstance(data, StellarError):
+            whole = whole and data.code == "not_found"
+            continue
+        if isinstance(data, BaseException):
+            raise data
+        for spec in (data.get("modes") or {}).values():
+            for field in (spec or {}).get("taskParams") or []:
+                if field.get("name") == "siteName":
+                    for choice in fields._choices(field):
+                        sites.setdefault(choice.strip().lower(), choice)
+    if whole:
+        _shape_sites_cache[inst] = (time.monotonic(), sites)
+    return sites
+
+
+async def _harvester_hints(inst: str, sites: set[str] | None, groups: list[dict[str, Any]] | None,
+                           started: list[str], waiting: dict[str, str]) -> list[str]:
+    """One line for each site of the started tasks that uses Shape harvesters and has none running.
+
+    `sites` are the sites as their task groups name them; None when tasks were started by id
+    alone, and then each task in `started` is read for its site. `groups` is the list of task
+    groups when the caller has read it. `waiting` is filled with the sites still looked for, so
+    that the caller can name them if this is cut short."""
+    known = await _shape_sites(inst)
+    if not known:
+        return []
+    if sites is None:
+        tasks = await asyncio.gather(*(client().task(inst, task) for task in started), return_exceptions=True)
+        sites = {str(t.get("site") or "") for t in tasks if isinstance(t, dict)}
+    now = time.monotonic()
+    waiting.update({name.lower(): name for name in sorted({str(s).strip() for s in sites})
+                    if name.lower() in known and now - _harvester_seen.get((inst, name.lower()), float("-inf")) >= HARVESTER_SEEN_FOR})
+    if not waiting:
+        return []
+    if groups is None:
+        groups = await client().task_groups(inst)
+    todo = [g for g in groups if str(g.get("site") or "").lower() in HARVESTER_SITES and g.get("taskCount") != 0]
+    left, read, why = todo[:STATUS_READS], 0, ""
+    while left and waiting and not why:
+        batch = left[:STATUS_BATCH]
+        _harvester_spent[:] = [at for at in _harvester_spent if time.monotonic() - at < 60]
+        if len(_harvester_spent) + len(batch) > HARVESTER_READS:
+            why = f"this check spends at most {HARVESTER_READS} status reads a minute and has spent them"
+            break
+        _harvester_spent.extend([time.monotonic()] * len(batch))
+        answers = await asyncio.gather(*(client().statuses(inst, g["id"]) for g in batch), return_exceptions=True)
+        running: list[str] = []
+        for rows in answers:
+            if isinstance(rows, StellarError) and rows.code == "not_found":
+                rows = []                       # a harvester deleted since the groups were listed
+            if isinstance(rows, StellarError):
+                why = why or f"a status read answered {rows.code}"
+                continue
+            if isinstance(rows, BaseException):
+                raise rows
+            read += 1
+            running += [r["taskId"] for r in rows if r.get("isRunning") and r.get("taskId")]
+        del left[:len(batch)]
+        # A status does not say which site a harvester makes cookies for; its task does.
+        for task in await asyncio.gather(*(client().task(inst, t) for t in running), return_exceptions=True):
+            if isinstance(task, StellarError):
+                why = why or f"a harvester's task could not be read ({task.code})"
+                continue
+            if isinstance(task, BaseException):
+                raise task
+            serves = str((task.get("details") or {}).get("siteName") or "").strip().lower()
+            _harvester_seen[(inst, serves)] = time.monotonic()
+            waiting.pop(serves, None)
+    unread = len(todo) - read
+    hints = []
+    for name in waiting.values():
+        if not todo:
+            head = f"No Shape harvester for {name} is running: the instance has no Shape harvester."
+        elif why or unread:
+            head = (f"Whether a Shape harvester for {name} runs was not found out: "
+                    f"{why or f'one call reads at most {STATUS_READS} harvester groups'}. {read} of {len(todo)} harvester "
+                    f"groups were read, and none of them was seen to run for {name}.")
+        else:
+            head = (f"No Shape harvester for {name} is running "
+                    f"({len(todo)} harvester group{'' if len(todo) == 1 else 's'} read).")
+        hints.append(f"{head} {_NO_HARVESTER}")
+    return hints
+
+
+async def _started(out: dict[str, Any], action: str, inst: str, sites: set[str] | None,
+                   groups: list[dict[str, Any]] | None, started: list[str]) -> dict[str, Any]:
+    """The answer to a start or a restart, with `hints` when a site of the tasks uses Shape
+    harvesters and none for it runs. The command has been sent by now, so nothing here may fail:
+    a caller told that its start failed would send it again."""
+    if action not in ("start", "restart") or (sites is None and not started):
+        return out
+    waiting: dict[str, str] = {}
+    try:
+        hints = await asyncio.wait_for(_harvester_hints(inst, sites, groups, started, waiting), HARVESTER_WAIT)
+    except Exception as exc:                # noqa: BLE001  (see above: the start itself went through)
+        how = ("in time" if isinstance(exc, TimeoutError)
+               else f"({exc.code if isinstance(exc, StellarError) else type(exc).__name__})")
+        # Before it is known that a site of these tasks uses harvesters there is nothing to say.
+        hints = [f"Whether a Shape harvester for {name} runs could not be read {how}. {_NO_HARVESTER}"
+                 for name in waiting.values()]
+    return {**out, "hints": hints} if hints else out
+
+
 async def _run(action: str, group: str | None, task_ids: list[str] | None, stagger_batch_size: int | None,
                stagger_delay_ms: int | None, instance: str | None) -> dict[str, Any]:
     inst = await _instance(instance)
+    if action != "start":
+        _harvester_seen.clear()     # what is stopped or restarted may be a harvester: look again at the next start
     if group:
-        g = await _task_group(inst, group)
+        groups = await client().task_groups(inst)
+        g = _pick(groups, group, "task group")
         result = await client().run_group(inst, g["id"], action, task_ids=task_ids or None,
                                           stagger_batch_size=stagger_batch_size, stagger_delay_ms=stagger_delay_ms)
-        return {"action": action, "group": _group_row(g),
-                "tasks": len(task_ids) if task_ids else "all", **(result if isinstance(result, dict) else {})}
+        out = {"action": action, "group": _group_row(g),
+               "tasks": len(task_ids) if task_ids else "all", **(result if isinstance(result, dict) else {})}
+        return await _started(out, action, inst, {str(g.get("site") or "")}, groups, [])
     if not task_ids:
         raise ToolError("Give a group, task_ids, or both.")
     if len(task_ids) > 10:
@@ -1228,7 +1394,7 @@ async def _run(action: str, group: str | None, task_ids: list[str] | None, stagg
             done.append(task_id)
         except StellarError as err:
             failed.append({"taskId": task_id, **err.as_dict()})
-    return {"action": action, "ok": not failed, "done": done, "failed": failed}
+    return await _started({"action": action, "ok": not failed, "done": done, "failed": failed}, action, inst, None, None, done)
 
 
 @_tool(title="Start tasks")
@@ -1237,7 +1403,14 @@ async def start_tasks(group: str | None = None, task_ids: list[str] | None = Non
                       instance: str | None = None) -> dict[str, Any]:
     """Start a whole group, some tasks of a group, or up to 10 tasks by id. Running tasks can check
     out and spend money. `stagger_batch_size` + `stagger_delay_ms` start in batches (e.g. 10 every
-    2500 ms). Returns once the app has taken the command; follow it with group_statuses."""
+    2500 ms). Returns once the app has taken the command; follow it with group_statuses.
+
+    When the tasks are of a site that uses Shape harvesters (the sites a harvester can be made
+    for: Target, Bandai and SportChekCa were seen) and no harvester for it is running, the tasks
+    are started all the same and the answer says so under `hints`. For that the statuses of the
+    harvester groups are read after the start, for fifteen seconds at most; nothing is read for
+    another site, and a harvester seen running is not read again for a minute. No `hints` does
+    not mean that the tasks have cookies: group_statuses says what they wait for."""
     return await _run("start", group, task_ids, stagger_batch_size, stagger_delay_ms, instance)
 
 
@@ -1253,7 +1426,8 @@ async def restart_tasks(group: str | None = None, task_ids: list[str] | None = N
                         stagger_batch_size: int | None = None, stagger_delay_ms: int | None = None,
                         instance: str | None = None) -> dict[str, Any]:
     """Restart a whole group, some tasks of a group, or up to 10 tasks by id. Running tasks can
-    check out and spend money."""
+    check out and spend money. Like start_tasks, the answer says under `hints` when the tasks are
+    of a site that uses Shape harvesters and none for it is running."""
     return await _run("restart", group, task_ids, stagger_batch_size, stagger_delay_ms, instance)
 
 

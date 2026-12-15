@@ -1,5 +1,32 @@
 # Changes
 
+## 0.4.0
+
+- `start_tasks` and `restart_tasks` say under `hints` when the tasks are of a site that uses
+  Shape harvesters (Target, Bandai, SportChekCa) and no harvester for it is running. The tasks
+  are started all the same: the look comes after the start and never refuses one. It costs one
+  status read for each harvester group, reads nothing for other sites, stops at the first
+  harvester found running for the site, and is limited to 30 status reads a minute and fifteen
+  seconds.
+- Shopify's "Use Rakuten?" (`stanley-cashback-confirm`) is a verified kind now: true or false. A
+  task made through the connector with a plain `true` showed the box ticked in the app. Every
+  kind of field in the schemas seen has a verified form; "not verified" stays for a kind a later
+  schema may bring.
+- A text is checked against the `pattern` of its field and refused with the schema's own message
+  (`patternError`), when the schema gives the pattern as text. The one field seen with a pattern
+  (Shopify's Price Check) comes with an empty one from the API: its text is sent as before, now
+  with a note that passes the form's message on, and `site_schema` puts that message in `sendAs`.
+- With `strict=false`, `notes` names each choice that went out although the schema does not list
+  it (a harvester's browser the schema does not name, or a slip).
+- `group_statuses` passes on `cartEvents`, `checkoutEvents` and `declineEvents` when a status has
+  them. The API's description does not list them.
+- The wiki says what is known of Target's `login` mode and of a tag product's `maxPrice` (the
+  app keeps it; whether a task uses it was not tested).
+- `group_statuses` says under `hints` when tasks say "Invalid Mode": the app took their start
+  and did not run them. Seen on a task of a mode its site no longer lists.
+- Ten modes that make an account, reset a password or sign up to a newsletter were started for the first time
+  (What was tested).
+
 ## 0.3.2
 
 - Documentation only; the server, the client and the check are as in 0.3.1.

@@ -190,11 +190,28 @@ def test_a_csv_list_is_not_a_setting_and_the_answer_says_where_it_goes():
 
 
 def test_a_kind_nobody_has_checked_is_sent_as_given_and_the_note_says_so():
-    out, notes = shape(mode({"type": "stanley-cashback-confirm", "name": "isRakuten"}), {"isRakuten": True})
-    assert out == {"isRakuten": True}
-    assert notes == ["isRakuten: a `stanley-cashback-confirm` field, form not verified: copy the form from a task made in the app (get_task)"]
-    assert fields.send_as({"type": "stanley-cashback-confirm"}).startswith("not verified")
+    """Every kind of the schemas seen so far has a verified form. A later schema may bring another."""
+    out, notes = shape(mode({"type": "some-later-kind", "name": "extra"}), {"extra": "yes"})
+    assert out == {"extra": "yes"}                       # as given: not turned into true
+    assert notes == ["extra: a `some-later-kind` field, form not verified: copy the form from a task made in the app (get_task)"]
+    assert fields.send_as({"type": "some-later-kind"}).startswith("not verified")
     assert fields.send_as({"type": "number"}) == "a number"
+
+
+def test_the_cashback_box_of_one_store_is_a_plain_yes_or_no():
+    """Shopify's "Use Rakuten?". Checked the other way round: a task made through the connector with
+    a plain `true` showed the box ticked in the app, and the setting read back as `true`."""
+    spec = mode({"type": "stanley-cashback-confirm", "name": "isRakuten"})
+    assert shape(spec, {"isRakuten": True}) == ({"isRakuten": True}, [])
+    out, notes = shape(spec, {"isRakuten": "yes"})
+    assert out == {"isRakuten": True} and notes == ["isRakuten: put in the app's form"]
+    assert shape(spec, {"isRakuten": "false"})[0] == {"isRakuten": False}
+    assert fields.send_as({"type": "stanley-cashback-confirm"}) == "true or false"
+    assert "must be true or false" in refused("stanley-cashback-confirm", "maybe")
+    # Left empty: no such setting on a new task, an empty text on an edit (which is what a task
+    # made in the app with the box unticked was seen to hold).
+    assert shape(spec, {"isRakuten": ""}) == ({}, ["isRakuten: empty, left out"])
+    assert shape(spec, {"isRakuten": ""}, fill_defaults=False)[0] == {"isRakuten": ""}
 
 
 def test_the_membership_box_of_one_store_is_a_plain_yes_or_no():
@@ -228,9 +245,86 @@ def test_not_strict_lets_unknown_names_and_choices_through_but_still_refuses_non
     spec = mode({"type": "list", "name": "region", "choices": ["US"]}, {"type": "number", "name": "delay"})
     out, notes = shape(spec, {"region": "Mars", "extra": {"a": 1}}, strict=False)
     assert out == {"region": "Mars", "extra": {"a": 1}}
-    assert notes == ["extra: not in the schema, sent as given"]
+    assert notes == ["region: 'Mars' is not among the schema's choices; sent as given", "extra: not in the schema, sent as given"]
     with pytest.raises(FieldProblems, match="must be a number"):
         shape(spec, {"delay": "soon"}, strict=False)
+
+
+def test_a_choice_sent_without_the_check_is_named_in_the_notes():
+    """With strict off nothing is refused, so the answer has to say what went out that the schema
+    does not list: the choice that was meant (a harvester's browser the schema does not name) and
+    the one that was a slip."""
+    spec = mode({"type": "list", "name": "shapeBrowser", "choices": ["Chrome", "Firefox"]},
+                {"type": "segmented", "name": "kind", "choices": ["Single SKU", "Tags"]},
+                {"type": "multilist", "name": "sizes", "choices": ["Random", "09.0"]},
+                {"type": "list", "name": "free", "choices": []})
+    out, notes = shape(spec, {"shapeBrowser": "Arc", "kind": "tags", "sizes": ["random", "12"], "free": "x"}, strict=False)
+    assert out == {"shapeBrowser": "Arc", "kind": "Tags", "sizes": [{"value": "Random"}, {"value": "12"}], "free": "x"}
+    assert "shapeBrowser: 'Arc' is not among the schema's choices; sent as given" in notes
+    assert "sizes: '12' is not among the schema's choices; sent as given" in notes
+    assert not [n for n in notes if n.startswith(("kind: 'Tags' is not", "free:"))]
+    # A choice the schema lists makes no such note, and nor does a field cleared on an edit.
+    assert shape(spec, {"shapeBrowser": "firefox"}, strict=False) == ({"shapeBrowser": "Firefox"}, ["shapeBrowser: put in the app's form"])
+    assert shape(spec, {"shapeBrowser": ""}, strict=False, fill_defaults=False) == ({"shapeBrowser": ""}, [])
+    # Checked, the same value is refused, and the choices are named.
+    with pytest.raises(FieldProblems, match="shapeBrowser: 'Arc' is not one of its choices: Chrome, Firefox"):
+        shape(spec, {"shapeBrowser": "Arc"})
+
+
+PRICE = {"type": "check-input", "name": "priceCheck", "patternError": "Must be a price range like 100-500"}
+
+
+def test_a_text_must_match_the_pattern_of_its_field_and_the_refusal_is_the_schemas_own_message():
+    spec = mode({**PRICE, "pattern": r"^\d+-\d+$"})
+    assert shape(spec, {"priceCheck": "100-500"}) == ({"priceCheck": "100-500"}, [])
+    with pytest.raises(FieldProblems) as caught:
+        shape(spec, {"priceCheck": "cheap"})
+    assert caught.value.problems == [r"priceCheck: Must be a price range like 100-500 (got 'cheap'; the schema's pattern is ^\d+-\d+$)"]
+    # A pattern without the schema's message still refuses, in words of its own.
+    with pytest.raises(FieldProblems, match="f: It does not match the field's pattern"):
+        shape(mode({"type": "input", "name": "f", "pattern": "^a+$"}), {"f": "b"})
+    # It is searched for, as JavaScript tests a text: a pattern without anchors is met anywhere.
+    assert one("input", "see 12 here", pattern=r"\d\d") == "see 12 here"
+    # A digit is an ASCII digit, as in JavaScript.
+    assert "pattern" in refused("input", "\u0661\u0662", pattern=r"^\d+$")
+
+
+def test_not_strict_sends_a_text_its_pattern_refuses_and_says_so():
+    spec = mode({**PRICE, "pattern": r"^\d+-\d+$"})
+    out, notes = shape(spec, {"priceCheck": "cheap"}, strict=False)
+    assert out == {"priceCheck": "cheap"}
+    assert notes == ["priceCheck: 'cheap' does not match the schema's pattern (Must be a price range like 100-500); sent as given"]
+
+
+def test_a_pattern_written_as_javascript_writes_one_is_read_with_its_flags():
+    assert one("input", "ABC", pattern="/^abc$/i") == "ABC"
+    assert "pattern" in refused("input", "ABC", pattern="/^abc$/")
+    assert "pattern" in refused("input", "abd", pattern="/^abc$/gi")       # a flag with no meaning here is passed over
+
+
+@pytest.mark.parametrize("pattern", [{}, "(?<n>x", "[", "", 5, ["^a$"]])
+def test_a_pattern_that_cannot_be_read_is_passed_over_and_the_note_gives_the_forms_message(pattern):
+    """Seen on a real instance: the one field with a pattern comes with `{}`, which is what a regular
+    expression of JavaScript becomes in JSON. Nothing can be checked then, and nothing is refused."""
+    out, notes = shape(mode({**PRICE, "pattern": pattern}), {"priceCheck": "anything"})
+    assert out == {"priceCheck": "anything"}
+    assert notes == ["priceCheck: the app's form checks this text against a pattern that could not be read from the schema, "
+                     'so it was not checked here. The form says: "Must be a price range like 100-500"']
+
+
+def test_a_pattern_is_asked_only_of_a_text_that_is_there():
+    spec = mode({**PRICE, "pattern": r"^\d+-\d+$"}, {"type": "number", "name": "n", "pattern": "^1$"},
+                {"type": "input", "name": "plain", "pattern": None})
+    assert shape(spec, {"priceCheck": ""}) == ({}, ["priceCheck: empty, left out"])          # an unticked box
+    assert shape(spec, {"priceCheck": ""}, fill_defaults=False) == ({"priceCheck": ""}, [])   # cleared on an edit
+    assert shape(spec, {"n": 5, "plain": "x"}) == ({"n": 5, "plain": "x"}, [])
+
+
+def test_send_as_gives_the_forms_message_for_a_field_with_a_pattern():
+    assert fields.send_as({**PRICE, "pattern": {}}) == (
+        "text (the box is ticked and holds this text); leave it out for an unticked box. "
+        'The app\'s form checks it against a pattern and says: "Must be a price range like 100-500"')
+    assert fields.send_as({"type": "check-input", "name": "discount"}) == fields.SEND_AS["check-input"]
 
 
 def test_defaults_are_filled_in_the_apps_form_only_for_what_was_left_out():
