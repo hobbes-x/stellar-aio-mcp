@@ -1052,9 +1052,14 @@ async def list_backups(instance: str | None = None) -> dict[str, Any]:
 
 @_tool(read_only=True, title="Check for updates")
 async def check_update(instance: str | None = None) -> dict[str, Any]:
-    """Makes the instance look for app and engine updates and returns what it found. Installs nothing."""
+    """Makes the instance look for app and engine updates and returns what it found. Installs nothing.
+    `hints` says what the state means: "ready" is an update that has been downloaded and is not
+    installed. Trust this over `updateAvailable` of list_instances, which was seen to stay true
+    after an install."""
     inst = await _instance(instance)
-    return await client().update_status(inst)
+    status = await client().update_status(inst)
+    hints = _update_hints(status)
+    return {**status, "hints": hints} if hints else status
 
 
 # ---- write: groups and tasks -----------------------------------------------------------------
@@ -1546,18 +1551,119 @@ async def clear_account_cookies(account_ids: list[str] | None = None, account_gr
     return {"done": True, **await client().clear_cookies(inst, list(wanted))}
 
 
+# ---- updates ----------------------------------------------------------------------------------
+# Seen on a real instance (macOS; app 4.1.1 to 4.1.2, engine 9.1.19 to 9.1.22): an install sent with
+# `force` while hundreds of tasks ran stopped them and downloaded both updates, and then the state stayed
+# "ready" for an hour. Nothing was installed and the app did not restart; its main window had
+# closed, and its captcha harvester windows stayed open and showed "Solving Captcha". A second
+# install call changed nothing. Quitting the app (Force Quit) and opening it again installed both.
+# The tasks the install had stopped were not started again. Stellar's guide says that after the
+# download the app asks for a click on Install & Restart, which the API cannot give.
+UPDATE_WAIT = 30         # seconds install_update watches the state after the install call
+UPDATE_POLL = 5.0        # seconds between two reads of the state while it watches
+_UPDATE_STATES = {
+    "ready": ('Downloaded and not installed. The app installs it when someone clicks "Install & Restart" in '
+              "its window, or when the app is quit and opened again; the API can do neither. Seen: after an "
+              "install through the API the app stayed \"ready\" with its main window gone, until it was quit "
+              "(Force Quit on macOS) and opened again, which installed it."),
+    "downloading": "Downloading. Read check_update again in a minute.",
+    "verifying": "Downloaded and being checked. Read check_update again in a minute.",
+    "installing": "Installing. The app or its engine restarts, and the instance is offline for a moment.",
+    "error": "The last check or install failed; `error` says why.",
+}
+UPDATE_STEPS = [
+    "Stop the running tasks first, with stop_tasks: the install is refused while tasks run. force=true "
+    "stops them instead, and they are started again after the restart only if the app is set to (its "
+    "setting Auto-Start Tasks on Restart): tasks stopped by a forced install were seen to stay stopped.",
+    "Captcha harvesters are not in the API: close them in the app (Close All Harvesters). Seen: they "
+    "stayed open, showing \"Solving Captcha\", while an install waited.",
+    "After the install call, read check_update. \"ready\" means downloaded and not installed: it waits "
+    "for a click on Install & Restart in the app, or for the app to be quit and opened again.",
+    "Once the instance is back on the new version, start the tasks you want again.",
+]
+
+
+def _update_hints(status: dict[str, Any]) -> list[str]:
+    hints = []
+    state = str(status.get("state") or "")
+    if state in _UPDATE_STATES:
+        hints.append(_UPDATE_STATES[state])
+    if status.get("runningTasks") and state in ("downloading", "verifying", "ready"):
+        hints.append("Tasks are running: an update that finishes downloading while tasks run is not installed "
+                     "(the API's description). Stop them, then call install_update again.")
+    return hints
+
+
+async def _watch_update(inst: str, before: Any, seconds: float) -> tuple[dict[str, Any] | None, bool]:
+    """The update state after an install call: read every few seconds until it settles, the instance
+    goes offline to restart, or `seconds` have passed. Returns the last state read (None if none
+    could be) and whether the instance went offline."""
+    status = None
+    waited = 0.0
+    while True:
+        try:
+            status = await client().update_status(inst)
+        except StellarError as err:
+            if err.code in ("not_found", "instance_offline", "instance_timeout"):
+                return status, True
+            raise
+        state = status.get("state")
+        if state in ("ready", "error") or (status.get("installed") != before and state in ("idle", "uptodate")):
+            return status, False
+        if waited >= seconds:
+            return status, False
+        await asyncio.sleep(UPDATE_POLL)
+        waited += UPDATE_POLL
+
+
 @_tool(destructive=True, title="Install updates")
 async def install_update(force: bool = False, confirm: bool = False, instance: str | None = None) -> dict[str, Any]:
-    """Download and install the available app and engine updates. The instance restarts and is offline
-    for a moment. Refused while tasks run unless `force` is true, which stops them and starts them
-    again afterwards. Without confirm=true it only shows what would be installed."""
+    """Download and install the available app and engine updates. Without confirm=true it only shows
+    what would be installed, the groups that have running tasks, and the steps to take first.
+
+    Stop the running tasks first (stop_tasks): the install is refused while tasks run. `force=true`
+    stops them instead; they come back after the restart only if the app's Auto-Start Tasks on
+    Restart setting says so, and tasks stopped this way were seen to stay stopped. Captcha
+    harvesters are not in the API: close them in the app.
+
+    With confirm=true the install is sent, and the state is then watched for up to 30 seconds. The
+    answer says `installedNow` only when the instance reports the new versions. "ready" means the
+    update is downloaded and waits for a click on Install & Restart in the app, or for the app to
+    be quit and opened again: seen on macOS, where nothing else installed it."""
     inst = await _instance(instance)
+    status = await client().update_status(inst)
     if not confirm:
-        status = await client().update_status(inst)
-        return _preview("install the available updates and restart the app or engine",
-                        available=status.get("available"), installed=status.get("installed"),
-                        runningTasks=status.get("runningTasks"), force=force)
-    return {"done": True, **await client().install_update(inst, force)}
+        details: dict[str, Any] = dict(available=status.get("available"), installed=status.get("installed"),
+                                       runningTasks=status.get("runningTasks"), force=force)
+        if status.get("runningTasks"):
+            found = await _running_groups(inst, [_group_row(g) for g in await client().task_groups(inst)],
+                                          whole=True, after=None)
+            details["runningGroups"] = [{k: g.get(k) for k in ("id", "name", "site", "running")} for g in found.get("groups") or []]
+        hints = _update_hints(status)
+        return _preview("install the available updates and restart the app or engine", **details,
+                        steps=UPDATE_STEPS, **({"hints": hints} if hints else {}))
+    before = status.get("installed")
+    result = await client().install_update(inst, force)
+    after, offline = await _watch_update(inst, before, UPDATE_WAIT)
+    out: dict[str, Any] = {"sent": True, **(result if isinstance(result, dict) else {})}
+    if offline:
+        out.update(restarting=True, installedNow=False,
+                   next="The instance went offline: it is restarting to install. list_instances shows it again once "
+                        "it is back; check_update then gives the versions.")
+        return out
+    if after is not None:
+        out.update(state=after.get("state"), installed=after.get("installed"), available=after.get("available"),
+                   error=after.get("error"), runningTasks=after.get("runningTasks"))
+    out["installedNow"] = bool(after and after.get("installed") != before)
+    hints = _update_hints(after or {})
+    if hints:
+        out["hints"] = hints
+    if not out["installedNow"]:
+        out["next"] = ("Not installed yet. Read check_update in a minute; if it stays \"ready\", click Install & Restart "
+                       "in the app, or quit the app and open it again.")
+    else:
+        out["next"] = "Start the tasks you want again: tasks stopped for the update do not come back by themselves."
+    return out
 
 
 def main() -> None:

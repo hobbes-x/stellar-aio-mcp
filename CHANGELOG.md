@@ -1,5 +1,20 @@
 # Changes
 
+## 0.5.0
+
+- `install_update` no longer says `done` when it has only sent the install. After the call it
+  watches the update state for up to 30 seconds and says `installedNow` only when the instance
+  reports the new versions; otherwise it gives the state, what it means and what to do. On
+  macOS an install sent through the API downloaded the update and then waited, state "ready",
+  for a click on Install & Restart in the app; quitting the app and opening it again installed it.
+- Its preview names the groups that have running tasks and gives the steps to take first: stop
+  the tasks, close the captcha harvesters in the app (they are not in the API), install, check.
+  `force` is described as what was seen: it stops the tasks, and they come back after the
+  restart only if the app's Auto-Start Tasks on Restart setting says so.
+- `check_update` adds `hints` that say what the state means ("ready": downloaded, not installed).
+  `updateAvailable` of `list_instances` was seen to stay true after an install; trust
+  `check_update`.
+
 ## 0.4.0
 
 - `start_tasks` and `restart_tasks` say under `hints` when the tasks are of a site that uses

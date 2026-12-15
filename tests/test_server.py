@@ -807,14 +807,93 @@ async def test_clear_cookies_previews_and_needs_exactly_one_target(tools, api):
     assert (await tools.clear_account_cookies(account_ids=["a1"], confirm=True))["cleared"] == 1
 
 
-async def test_install_update_previews_what_would_be_installed(tools, api):
-    api.get(f"/instances/{INST}/update").mock(return_value=ok(
-        {"state": "idle", "installed": {"app": "4.0.0"}, "available": [{"name": "engine"}], "runningTasks": 4}))
-    route = api.post(f"/instances/{INST}/update").mock(return_value=ok({"started": True, "state": "downloading"}))
+AVAILABLE = [{"component": "app", "fromVersion": "4.1.1", "toVersion": "4.1.2"}]
+OLD, NEW = {"app": "4.1.1", "engine": "9.1.19"}, {"app": "4.1.2", "engine": "9.1.22"}
+
+
+def update_state(state, installed=OLD, running=0, available=AVAILABLE):
+    return ok({"state": state, "channel": "stable", "installed": installed, "available": available,
+               "error": None, "lastCheckedAt": "2026-01-01T00:00:00Z", "runningTasks": running})
+
+
+async def test_install_update_previews_the_running_groups_and_the_steps_to_take_first(tools, api):
+    api.get("/instances").mock(return_value=ok([instance(runningTasks=4, runningGroups=1)]))
+    api.get(f"/instances/{INST}/update").mock(return_value=update_state("available", running=4))
+    groups(api)
+    api.get(f"/instances/{INST}/task-groups/g1/statuses").mock(return_value=ok(
+        [{"taskId": f"t{i}", "isRunning": True, "type": "INFO", "message": "In Queue"} for i in range(4)]))
+    api.get(f"/instances/{INST}/task-groups/g2/statuses").mock(return_value=ok([]))
+    route = api.post(f"/instances/{INST}/update").mock(return_value=ok({"started": True}))
     preview = await tools.install_update()
-    assert preview["confirm_required"] and preview["runningTasks"] == 4 and route.call_count == 0
-    assert (await tools.install_update(force=True, confirm=True))["started"] is True
+    assert preview["confirm_required"] and route.call_count == 0
+    assert preview["runningTasks"] == 4
+    assert preview["runningGroups"] == [{"id": "g1", "name": "Target restocks", "site": "target", "running": 4}]
+    assert preview["steps"][0].startswith("Stop the running tasks first, with stop_tasks")
+    assert any("Close All Harvesters" in step for step in preview["steps"])
+    assert any("Install & Restart" in step for step in preview["steps"])
+
+
+async def test_install_update_preview_reads_no_group_when_nothing_runs(tools, api):
+    api.get(f"/instances/{INST}/update").mock(return_value=update_state("available"))
+    listed = groups(api)
+    preview = await tools.install_update()
+    assert "runningGroups" not in preview and listed.call_count == 0 and preview["steps"]
+
+
+async def test_an_install_that_stops_at_ready_is_not_called_installed(tools, api, no_sleep):
+    """Seen on macOS: the update was downloaded and then waited, "ready", for a click in the app."""
+    status = api.get(f"/instances/{INST}/update").mock(side_effect=[
+        update_state("available", running=918), update_state("downloading"), update_state("ready")])
+    route = api.post(f"/instances/{INST}/update").mock(return_value=ok({"started": True, "state": "downloading"}))
+    result = await tools.install_update(force=True, confirm=True)
     assert json.loads(route.calls.last.request.content) == {"force": True}
+    assert result["sent"] and result["started"] and result["state"] == "ready"
+    assert result["installedNow"] is False and result["installed"] == OLD
+    assert "Install & Restart" in result["hints"][0] and "quit" in result["next"]
+    assert status.call_count == 3 and no_sleep == [server.UPDATE_POLL]
+
+
+async def test_an_install_that_restarts_the_instance_says_so(tools, api):
+    api.get(f"/instances/{INST}/update").mock(side_effect=[
+        update_state("available"), update_state("installing"), fail(404, "not_found", "No such online instance")])
+    api.post(f"/instances/{INST}/update").mock(return_value=ok({"started": True}))
+    result = await tools.install_update(confirm=True)
+    assert result["restarting"] is True and result["installedNow"] is False and "list_instances" in result["next"]
+
+
+async def test_an_install_is_called_installed_once_the_versions_change(tools, api):
+    api.get(f"/instances/{INST}/update").mock(side_effect=[
+        update_state("available"), update_state("idle", installed=NEW, available=[])])
+    api.post(f"/instances/{INST}/update").mock(return_value=ok({"started": True}))
+    result = await tools.install_update(confirm=True)
+    assert result["installedNow"] is True and result["installed"] == NEW
+    assert "do not come back by themselves" in result["next"]
+
+
+async def test_watching_an_install_stops_after_its_time(tools, api, no_sleep, monkeypatch):
+    monkeypatch.setattr(server, "UPDATE_WAIT", 10)
+    api.get(f"/instances/{INST}/update").mock(side_effect=[update_state("available")] + [update_state("downloading")] * 10)
+    api.post(f"/instances/{INST}/update").mock(return_value=ok({"started": True}))
+    result = await tools.install_update(confirm=True)
+    assert result["state"] == "downloading" and result["installedNow"] is False
+    assert sum(no_sleep) == 10 and "check_update in a minute" in result["hints"][0] + result["next"]
+
+
+async def test_an_install_the_app_refuses_is_an_error_and_nothing_is_watched(tools, api):
+    status = api.get(f"/instances/{INST}/update").mock(return_value=update_state("available", running=3))
+    api.post(f"/instances/{INST}/update").mock(return_value=fail(409, "instance_rejected", "Tasks are running"))
+    with pytest.raises(ToolError, match="Tasks are running"):
+        await tools.install_update(confirm=True)
+    assert status.call_count == 1
+
+
+async def test_check_update_says_what_ready_means(tools, api):
+    api.get(f"/instances/{INST}/update").mock(return_value=update_state("ready", running=2))
+    result = await tools.check_update()
+    assert result["state"] == "ready" and "Install & Restart" in result["hints"][0]
+    assert "Tasks are running" in result["hints"][1]
+    api.get(f"/instances/{INST}/update").mock(return_value=update_state("idle", installed=NEW, available=[]))
+    assert "hints" not in await tools.check_update()
 
 
 # ---- errors and the key ----------------------------------------------------------------------

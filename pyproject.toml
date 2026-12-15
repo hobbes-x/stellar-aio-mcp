@@ -1,6 +1,6 @@
 [project]
 name = "stellar-aio-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Unofficial MCP server and async Python client for the Stellar AIO Public API"
 readme = "README.md"
 license = "Apache-2.0"
